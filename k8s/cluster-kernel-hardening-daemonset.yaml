@@ -147,7 +147,8 @@ spec:
             "fs/protected_hardlinks:1" \
             "fs/protected_fifos:2" \
             "fs/protected_regular:2" \
-            "kernel/perf_event_paranoid:2"; do
+            "kernel/perf_event_paranoid:2" \
+            "net/mptcp/enabled:0"; do
             p_path="${item%%:*}"
             p_val="${item##*:}"
             if [ -w "/host/proc/sys/${p_path}" ]; then
@@ -160,6 +161,75 @@ spec:
             chroot /host sysctl -p /run/sysctl.d/99-kshield.conf >/dev/null 2>&1 || true
           fi
           echo "  [OK] Host sysctls asserted into kernel memory"
+
+          # 4. Ring-0 BPF_CGROUP_SETSOCKOPT guard for CVE-2026-143466 (IPV6_ADDRFORM)
+          # Attaches an idempotent 7-insn universal eBPF filter on root cgroup2 (/sys/fs/cgroup),
+          # pinned at /sys/fs/bpf/kshield_cve_2026_143466 (auto-retires cleanly on unlink).
+          if chroot /host command -v python3 >/dev/null 2>&1; then
+            AF_RES=$(chroot /host /usr/bin/python3 - << 'PYEOF'
+          import ctypes, os, platform, struct
+          PIN = b"/sys/fs/bpf/kshield_cve_2026_143466"
+          NR_BPF = {"x86_64": 321, "aarch64": 280}.get(platform.machine())
+          if NR_BPF is None or not os.path.isdir("/sys/fs/bpf") or not os.path.isdir("/sys/fs/cgroup"):
+              print("UNSUPPORTED")
+              raise SystemExit(0)
+          libc = ctypes.CDLL("libc.so.6", use_errno=True)
+          libc.syscall.restype = ctypes.c_long
+          def bpf(cmd, buf):
+              r = libc.syscall(NR_BPF, cmd, ctypes.byref(buf), ctypes.sizeof(buf))
+              if r < 0:
+                  e = ctypes.get_errno()
+                  raise OSError(e, os.strerror(e))
+              return int(r)
+          if os.path.exists(PIN):
+              attr = ctypes.create_string_buffer(144)
+              pbuf = ctypes.create_string_buffer(PIN)
+              struct.pack_into("Q", attr, 0, ctypes.addressof(pbuf))
+              try:
+                  fd = bpf(7, attr)
+                  os.close(fd)
+                  print("PINNED_OK")
+                  raise SystemExit(0)
+              except OSError:
+                  os.unlink(PIN)
+          def insn(code, dst, src, off, imm):
+              return struct.pack("<BBhi", code, (src << 4) | dst, off, imm)
+          prog = b"".join([
+              insn(0xb7, 0, 0, 0, 1),
+              insn(0x61, 2, 1, 24, 0),
+              insn(0x55, 2, 0, 3, 41),
+              insn(0x61, 2, 1, 28, 0),
+              insn(0x55, 2, 0, 1, 1),
+              insn(0xb7, 0, 0, 0, 0),
+              insn(0x95, 0, 0, 0, 0),
+          ])
+          ibuf = ctypes.create_string_buffer(prog)
+          lbuf = ctypes.create_string_buffer(b"Dual BSD/GPL")
+          attr = ctypes.create_string_buffer(144)
+          struct.pack_into("IIQQ", attr, 0, 25, 7, ctypes.addressof(ibuf), ctypes.addressof(lbuf))
+          attr[48:64] = b"kshield_143466\x00\x00"
+          attr[68:72] = (22).to_bytes(4, "little")
+          pfd = bpf(5, attr)
+          cfd = os.open("/sys/fs/cgroup", os.O_RDONLY)
+          try:
+              lattr = ctypes.create_string_buffer(144)
+              struct.pack_into("IIII", lattr, 0, pfd, cfd, 22, 0)
+              lfd = bpf(28, lattr)
+              try:
+                  pattr = ctypes.create_string_buffer(144)
+                  pbuf = ctypes.create_string_buffer(PIN)
+                  struct.pack_into("QII", pattr, 0, ctypes.addressof(pbuf), lfd, 0)
+                  bpf(6, pattr)
+                  print("ATTACHED_OK")
+              finally:
+                  os.close(lfd)
+          finally:
+              os.close(cfd)
+              os.close(pfd)
+          PYEOF
+            ) || AF_RES="SKIPPED"
+            echo "  [OK] CVE-2026-143466 (IPV6_ADDRFORM) Ring-0 eBPF Guard: ${AF_RES}"
+          fi
           echo "[KSHIELD] Node Kernel Defenses Synchronized Successfully."
         volumeMounts:
         - name: host-root

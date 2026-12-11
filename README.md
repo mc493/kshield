@@ -1,5 +1,5 @@
 # kshield (UKDF): Emergency Zero-Downtime Linux Kernel Defense & Zero-Day Hardening Engine
-### Active Hotpatching & Compensating Controls for CVE-2026-98432 (MPTCP RCE), CVE-2024-1086 (Netfilter), CVE-2026-53266, CVE-2025-39964 & Seccomp Syscall Disarmament
+### Active Hotpatching & Compensating Controls for CVE-2026-143466 (Use-After-Rebirth), CVE-2026-98432 (MPTCP RCE), CVE-2024-1086 (Netfilter), CVE-2026-53266, CVE-2025-39964 & Seccomp Syscall Disarmament
 
 [![CI](https://github.com/mc493/kshield/actions/workflows/ci.yml/badge.svg)](https://github.com/mc493/kshield/actions)
 [![Release](https://img.shields.io/github/v/tag/mc493/kshield?color=blue&label=Release)](https://github.com/mc493/kshield/releases)
@@ -17,6 +17,7 @@
 **`kshield`** (implementing the **Universal Kernel Defense Framework / UKDF**) is an enterprise systems defense engine engineered to systematically eliminate exploitable Linux kernel attack surfaces without requiring kernel recompilations, reboots, or production service downtime.
 
 It provides immediate, zero-dependency Day-0 compensating controls and exploit-path prevention targeting critical pre-authentication and local privilege escalation primitives associated with:
+* **CVE-2026-143466 (CVSS 7.8 High — *Use-After-Rebirth*):** Local root LPE & container escape via obsolete `IPV6_ADDRFORM` socket conversion (**requires no user namespace**). Neutralized at Ring-0 across `x86_64` & `aarch64` via a 7-instruction `BPF_CGROUP_SETSOCKOPT` root-cgroup guard + Seccomp (`ENOPROTOOPT`).
 * **CVE-2026-98432 (CVSS 9.8 Critical):** Multipath TCP (MPTCP) remote ring-0 Use-After-Free & heap grooming exploit chain.
 * **CVE-2024-1086 (CVSS 7.8 High):** Netfilter `nf_tables` double-free privilege escalation.
 * **CVE-2026-53266 (CVSS 7.5 High):** Netfilter bridging `ebtables` ARP table corruption.
@@ -33,6 +34,7 @@ When critical vulnerabilities are added to the CISA Known Exploited Vulnerabilit
 
 | Target CVE | Affected Subsystem | Attack Vector | `kshield` Compensating Control | Zero-Downtime Mechanism |
 | :--- | :--- | :--- | :--- | :--- |
+| **CVE-2026-143466** | IPv6 / TCP (`IPV6_ADDRFORM`) | Local Root LPE & Container Escape *(No UserNS)* | 7-insn `BPF_CGROUP_SETSOCKOPT` + Seccomp | Rejects `setsockopt(41, 1)` in Ring-0 before `do_ipv6_setsockopt()` (`EPERM` / `ENOPROTOOPT`); clean unlink-to-retire |
 | **CVE-2026-98432** | IPv4 / Multipath TCP | Remote Pre-Auth Root RCE | `net.mptcp.enabled = 0` | Sysctl disarm + `/run/sysctl.d` injection |
 | **CVE-2026-53266** | Netfilter (`ebtables`) | Local Kernel Memory Corruption | Disarm module loader (`/bin/true`) | RAM eviction (`modprobe -r`) + Volatile `/run/modprobe.d` override |
 | **CVE-2025-39964** | Crypto Netlink (`AF_ALG`) | Container Breakout / LPE | Synchronous Seccomp Gating | Returns `EACCES` (`SCMP_ACT_ERRNO`) on `socket(38)` before ring-0 dispatch |
@@ -41,7 +43,7 @@ When critical vulnerabilities are added to the CISA Known Exploited Vulnerabilit
 
 > [!NOTE]
 > **Architectural & Research Disambiguation:**  
-> The Universal Kernel Defense Framework (UKDF) and its reference engine `kshield` represent an independent systems engineering architecture designed for Day-0 compensating controls, Seccomp sandboxing, and append-only cryptographic WORM notarization. It has no affiliation or architectural connection with prior academic research papers or academic defense prototypes that utilize similar terminology or acronyms (such as academic eBPF runtime defense papers titled *kShield*). UKDF explicitly operates without in-kernel eBPF instrumentation, relying instead on deterministic syscall gating, modprobe loader sealing, and standard-library POSIX cryptographic chaining.
+> The Universal Kernel Defense Framework (UKDF) and its reference engine `kshield` represent an independent systems engineering architecture designed for Day-0 compensating controls, Seccomp sandboxing, syscall-boundary policy enforcement, and append-only cryptographic WORM notarization. It has no affiliation or architectural connection with prior academic research prototypes using similar names. UKDF avoids invasive internal kernel kprobes or function-patching; where whole-syscall UAPI gating is required on unconfined host processes (such as blocking the deprecated 1997 `IPV6_ADDRFORM` socket option for `CVE-2026-143466`), `kshield guard-ipv6-addrform` attaches a verifier-proved 7-instruction `BPF_CGROUP_SETSOCKOPT` policy filter at the UAPI syscall entry boundary before any socket lock is acquired, alongside Seccomp, modprobe sealing, and POSIX WORM chaining.
 
 ---
 
@@ -146,6 +148,18 @@ kshield record-event --topic security.audit --data '{"status": "hardened", "prof
 
 # Verify immediate sequential integrity of the newly committed block
 kshield verify-ledger --full
+```
+
+### 7. Ring-0 Virtual Patch for `CVE-2026-143466` (`IPV6_ADDRFORM` — Zero Reboot)
+```bash
+# Non-destructive behavioral oracle (ENOTCONN=vulnerable, EPERM=blocked, ENOPROTOOPT=patched kernel)
+kshield guard-ipv6-addrform --status
+
+# Attach and pin 7-instruction BPF_CGROUP_SETSOCKOPT guard to /sys/fs/cgroup (x86_64 & aarch64)
+sudo kshield guard-ipv6-addrform --apply
+
+# Retire cleanly after upgrading to a vendor-patched kernel (>= 6.1.194 / 6.6.164 / 6.12.121 / 6.18.67 / 7.3.8)
+sudo kshield guard-ipv6-addrform --retire
 ```
 
 ### 7. Cross-Node Dual-Witness Streaming Bridge

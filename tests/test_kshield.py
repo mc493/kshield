@@ -338,15 +338,69 @@ class TestSeccompProfileIntegrity(unittest.TestCase):
         self.assertIn(38, args_values)
         self.assertIn(262, args_values)
 
+        # Verify setsockopt blocks obsolete IPV6_ADDRFORM (level=41, optname=1) with ENOPROTOOPT (92)
+        sockopt_rules = [r for r in profile.get("syscalls", []) if "setsockopt" in r.get("names", [])]
+        self.assertGreaterEqual(len(sockopt_rules), 1)
+        ipv6_af_match = any(
+            r.get("errnoRet") == 92
+            and any(a.get("index") == 1 and a.get("value") == 41 for a in r.get("args", []))
+            and any(a.get("index") == 2 and a.get("value") == 1 for a in r.get("args", []))
+            for r in sockopt_rules
+        )
+        self.assertTrue(ipv6_af_match, "Missing CVE-2026-143466 IPV6_ADDRFORM setsockopt seccomp rule")
+
 
 class TestSandboxProbing(unittest.TestCase):
     """Validates non-destructive exploit primitive probing logic."""
 
     def test_mptcp_probe_included(self):
-        """Verifies test_blocked_primitives probes MPTCP and records a valid status."""
+        """Verifies test_blocked_primitives probes MPTCP and IPV6_ADDRFORM and records valid statuses."""
         results = kshield.KShieldSandbox.test_blocked_primitives()
         self.assertIn("mptcp", results)
         self.assertIn(results["mptcp"], ("BLOCKED", "UNPROTECTED", "HOST_PERMITTED"))
+        self.assertIn("ipv6_addrform", results)
+        self.assertIn(results["ipv6_addrform"], ("BLOCKED", "UNSUPPORTED", "UNPROTECTED", "HOST_PERMITTED"))
+
+
+class TestIpv6AddrformGuard(unittest.TestCase):
+    """Validates CVE-2026-143466 BPF_CGROUP_SETSOCKOPT bytecode generator and behavioral oracle."""
+
+    def test_universal_ebpf_bytecode_invariants(self):
+        """Verifies exact 7-instruction BPF_CGROUP_SETSOCKOPT program layout."""
+        import struct
+        prog = kshield.KShieldCgroupGuard.build_ipv6_addrform_bpf_insns()
+        self.assertEqual(len(prog), 7 * 8)
+        insns = [struct.unpack_from("<BBhi", prog, i * 8) for i in range(7)]
+        self.assertEqual(insns[0], (0xb7, 0x00, 0, 1))    # r0 = 1 (ALLOW)
+        self.assertEqual(insns[1], (0x61, 0x12, 24, 0))   # r2 = *(u32 *)(r1 + 24) [level]
+        self.assertEqual(insns[2], (0x55, 0x02, 3, 41))   # if r2 != IPPROTO_IPV6(41) goto exit
+        self.assertEqual(insns[3], (0x61, 0x12, 28, 0))   # r2 = *(u32 *)(r1 + 28) [optname]
+        self.assertEqual(insns[4], (0x55, 0x02, 1, 1))    # if r2 != IPV6_ADDRFORM(1) goto exit
+        self.assertEqual(insns[5], (0xb7, 0x00, 0, 0))    # r0 = 0 (DENY -> EPERM)
+        self.assertEqual(insns[6], (0x95, 0x00, 0, 0))    # exit
+
+    def test_behavioral_probe_returns_structured_verdict(self):
+        """Verifies non-destructive IPV6_ADDRFORM oracle preserves IPV6_V6ONLY control behavior."""
+        res = kshield.KShieldCgroupGuard.probe_ipv6_addrform()
+        self.assertEqual(res["cve"], "CVE-2026-143466")
+        self.assertIn(res["status"], ("BLOCKED", "PATCHED_KERNEL", "VULNERABLE_ACTIVE", "IPV6_DISABLED"))
+        if res["status"] != "IPV6_DISABLED":
+            self.assertTrue(res["ipv6_v6only_ok"])
+
+    def test_cli_guard_ipv6_addrform_parsing(self):
+        """Verifies guard-ipv6-addrform subcommand flags parse cleanly."""
+        parser = kshield.build_parser()
+        args_default = parser.parse_args(["guard-ipv6-addrform", "--json"])
+        self.assertEqual(args_default.command, "guard-ipv6-addrform")
+        self.assertTrue(args_default.json)
+        self.assertFalse(args_default.apply)
+        self.assertFalse(args_default.retire)
+
+        args_apply = parser.parse_args(["guard-ipv6-addrform", "--apply"])
+        self.assertTrue(args_apply.apply)
+
+        args_retire = parser.parse_args(["guard-ipv6-addrform", "--retire"])
+        self.assertTrue(args_retire.retire)
 
 
 class TestCliParsing(unittest.TestCase):

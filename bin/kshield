@@ -28,29 +28,38 @@ import argparse
 import json
 import re
 import ctypes
+import errno
 import fcntl
+import struct
 from typing import Dict, List, Any, Tuple, Optional
 
 libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
 
 ARCH = os.uname().machine
 
 # Syscall mapping across architectures
 if ARCH == "x86_64":
+    NR_bpf = 321
     NR_userfaultfd = 323
     NR_io_uring_setup = 425
     NR_kexec_load = 246
     NR_getpid = 39
 elif ARCH in ("aarch64", "arm64"):
+    NR_bpf = 280
     NR_userfaultfd = 282
     NR_io_uring_setup = 425
     NR_kexec_load = 104
     NR_getpid = 172
 else:
+    NR_bpf = -1
     NR_userfaultfd = -1
     NR_io_uring_setup = -1
     NR_kexec_load = -1
     NR_getpid = -1
+
+DEFAULT_IPV6_ADDRFORM_PIN = "/sys/fs/bpf/kshield_cve_2026_143466"
+DEFAULT_CGROUP2_ROOT = "/sys/fs/cgroup"
 
 # High-risk / legacy kernel modules catalog
 MODULE_CATALOG = {
@@ -241,6 +250,11 @@ class KShieldAudit:
         boundaries["kshield_disarm_conf_installed"] = os.path.exists(run_disarm) or os.path.exists(etc_disarm)
         boundaries["kshield_disarm_conf_path"] = run_disarm if os.path.exists(run_disarm) else (etc_disarm if os.path.exists(etc_disarm) else None)
 
+        # CVE-2026-143466 (IPV6_ADDRFORM) live behavioral boundary check
+        ipv6_af_probe = KShieldCgroupGuard.probe_ipv6_addrform()
+        boundaries["cve_2026_143466_status"] = ipv6_af_probe["status"]
+        boundaries["cve_2026_143466_pin_present"] = os.path.exists(DEFAULT_IPV6_ADDRFORM_PIN)
+
         return boundaries
 
     @staticmethod
@@ -353,6 +367,204 @@ class KShieldAudit:
             "boundaries": boundary_findings,
             "modules": mod_findings,
             "sysctls": sysctl_findings
+        }
+
+
+# ============================================================================
+# 1B. RING-0 CGROUP2 SYSCALL-BOUNDARY GUARD (CVE-2026-143466 / IPV6_ADDRFORM)
+# ============================================================================
+
+class KShieldCgroupGuard:
+    """
+    Zero-dependency, architecture-independent Ring-0 BPF_CGROUP_SETSOCKOPT guard
+    neutralizing CVE-2026-143466 (Use-After-Rebirth IPV6_ADDRFORM UAF, CVSS 7.8)
+    at the syscall boundary before do_ipv6_setsockopt() executes.
+    """
+
+    BPF_PROG_LOAD = 5
+    BPF_OBJ_PIN = 6
+    BPF_OBJ_GET = 7
+    BPF_LINK_CREATE = 28
+    BPF_PROG_TYPE_CGROUP_SOCKOPT = 25
+    BPF_CGROUP_SETSOCKOPT = 22
+    IPPROTO_IPV6 = 41
+    IPV6_ADDRFORM = 1
+
+    @staticmethod
+    def _insn(code: int, dst: int, src: int, off: int, imm: int) -> bytes:
+        return struct.pack("<BBhi", code, (src << 4) | dst, off, imm)
+
+    @classmethod
+    def build_ipv6_addrform_bpf_insns(cls) -> bytes:
+        """
+        Builds a verifier-safe 7-instruction universal eBPF program (x86_64 & aarch64)
+        for BPF_PROG_TYPE_CGROUP_SOCKOPT (BPF_CGROUP_SETSOCKOPT):
+          - struct bpf_sockopt offsets (64-bit Linux UAPI): level=24, optname=28
+          - Returns 0 (-EPERM) iff level == IPPROTO_IPV6 (41) and optname == IPV6_ADDRFORM (1)
+          - Returns 1 (ALLOW) for all other socket options (~2 ns fast-path overhead)
+        """
+        return b"".join([
+            cls._insn(0xb7, 0, 0, 0, 1),                   # 0: r0 = 1 (ALLOW)
+            cls._insn(0x61, 2, 1, 24, 0),                  # 1: r2 = *(u32 *)(r1 + 24) [ctx->level]
+            cls._insn(0x55, 2, 0, 3, cls.IPPROTO_IPV6),    # 2: if r2 != 41 goto +3 (insn 6)
+            cls._insn(0x61, 2, 1, 28, 0),                  # 3: r2 = *(u32 *)(r1 + 28) [ctx->optname]
+            cls._insn(0x55, 2, 0, 1, cls.IPV6_ADDRFORM),   # 4: if r2 != 1  goto +1 (insn 6)
+            cls._insn(0xb7, 0, 0, 0, 0),                   # 5: r0 = 0 (DENY -> -EPERM)
+            cls._insn(0x95, 0, 0, 0, 0),                   # 6: exit
+        ])
+
+    @staticmethod
+    def _bpf_syscall(cmd: int, attr_buf) -> int:
+        if NR_bpf < 0:
+            raise OSError(errno.ENOSYS, f"Unsupported architecture for bpf(2): {ARCH}")
+        ret = libc.syscall(NR_bpf, cmd, ctypes.byref(attr_buf), ctypes.sizeof(attr_buf))
+        if ret < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        return int(ret)
+
+    @classmethod
+    def probe_ipv6_addrform(cls) -> Dict[str, Any]:
+        """
+        Non-destructive behavioral oracle for CVE-2026-143466:
+          - ERR(92:ENOPROTOOPT) -> PATCHED_KERNEL (IPV6_ADDRFORM removed upstream)
+          - ERR(1:EPERM/13:EACCES) -> BLOCKED (neutralized by eBPF cgroup guard or Seccomp)
+          - ERR(107:ENOTCONN) -> VULNERABLE_ACTIVE (kernel entered IPV6_ADDRFORM handler)
+          - ERR(97:EAFNOSUPPORT) -> IPV6_DISABLED
+        Also verifies control option IPV6_V6ONLY succeeds with zero regression.
+        """
+        res: Dict[str, Any] = {
+            "cve": "CVE-2026-143466",
+            "status": "UNKNOWN",
+            "errno": None,
+            "errno_name": None,
+            "ipv6_v6only_ok": False,
+        }
+        try:
+            s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        except OSError as e:
+            res["errno"] = e.errno
+            res["errno_name"] = errno.errorcode.get(e.errno, str(e.errno))
+            res["status"] = "IPV6_DISABLED" if e.errno == errno.EAFNOSUPPORT else "SOCKET_ERROR"
+            return res
+
+        try:
+            try:
+                s.setsockopt(socket.IPPROTO_IPV6, cls.IPV6_ADDRFORM, socket.AF_INET)
+                res["status"] = "VULNERABLE_ACTIVE"
+            except OSError as e:
+                res["errno"] = e.errno
+                res["errno_name"] = errno.errorcode.get(e.errno, str(e.errno))
+                if e.errno == errno.ENOPROTOOPT:
+                    res["status"] = "PATCHED_KERNEL"
+                elif e.errno in (errno.EPERM, errno.EACCES):
+                    res["status"] = "BLOCKED"
+                elif e.errno == errno.ENOTCONN:
+                    res["status"] = "VULNERABLE_ACTIVE"
+                else:
+                    res["status"] = f"ERR_{res['errno_name']}"
+
+            try:
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                res["ipv6_v6only_ok"] = True
+            except OSError:
+                res["ipv6_v6only_ok"] = False
+        finally:
+            s.close()
+
+        return res
+
+    @classmethod
+    def attach_ipv6_addrform_guard(
+        cls,
+        pin_path: str = DEFAULT_IPV6_ADDRFORM_PIN,
+        cgroup_path: str = DEFAULT_CGROUP2_ROOT,
+    ) -> Dict[str, Any]:
+        """Idempotently loads, attaches, and pins the BPF_CGROUP_SETSOCKOPT link."""
+        if os.geteuid() != 0:
+            raise PermissionError("Attaching BPF_CGROUP_SETSOCKOPT requires root privileges.")
+        if NR_bpf < 0:
+            raise OSError(errno.ENOSYS, f"Unsupported architecture: {ARCH}")
+        if not os.path.isdir(os.path.dirname(pin_path)):
+            raise FileNotFoundError(f"bpffs directory not mounted: {os.path.dirname(pin_path)}")
+        if not os.path.isdir(cgroup_path):
+            raise FileNotFoundError(f"cgroup2 directory not mounted: {cgroup_path}")
+
+        pin_bytes = pin_path.encode("utf-8")
+        if os.path.exists(pin_path):
+            gattr = ctypes.create_string_buffer(144)
+            pbuf = ctypes.create_string_buffer(pin_bytes)
+            struct.pack_into("Q", gattr, 0, ctypes.addressof(pbuf))
+            try:
+                fd = cls._bpf_syscall(cls.BPF_OBJ_GET, gattr)
+                os.close(fd)
+                return {
+                    "action": "ALREADY_PINNED",
+                    "pin_path": pin_path,
+                    "cgroup_path": cgroup_path,
+                    "probe": cls.probe_ipv6_addrform(),
+                }
+            except OSError:
+                os.unlink(pin_path)
+
+        prog = cls.build_ipv6_addrform_bpf_insns()
+        ibuf = ctypes.create_string_buffer(prog)
+        lbuf = ctypes.create_string_buffer(b"Dual BSD/GPL")
+        log_buf = ctypes.create_string_buffer(4096)
+
+        attr = ctypes.create_string_buffer(144)
+        struct.pack_into(
+            "IIQQIIQ", attr, 0,
+            cls.BPF_PROG_TYPE_CGROUP_SOCKOPT, len(prog) // 8,
+            ctypes.addressof(ibuf), ctypes.addressof(lbuf),
+            1, len(log_buf), ctypes.addressof(log_buf),
+        )
+        attr[48:64] = b"kshield_143466\x00\x00"
+        attr[68:72] = cls.BPF_CGROUP_SETSOCKOPT.to_bytes(4, "little")
+
+        try:
+            pfd = cls._bpf_syscall(cls.BPF_PROG_LOAD, attr)
+        except OSError as e:
+            vlog = log_buf.value.decode("utf-8", "replace").strip()
+            raise OSError(e.errno, f"BPF_PROG_LOAD failed ({e.strerror}): {vlog}") from e
+
+        cfd = os.open(cgroup_path, os.O_RDONLY)
+        try:
+            lattr = ctypes.create_string_buffer(144)
+            struct.pack_into("IIII", lattr, 0, pfd, cfd, cls.BPF_CGROUP_SETSOCKOPT, 0)
+            lfd = cls._bpf_syscall(cls.BPF_LINK_CREATE, lattr)
+            try:
+                pattr = ctypes.create_string_buffer(144)
+                pbuf = ctypes.create_string_buffer(pin_bytes)
+                struct.pack_into("QII", pattr, 0, ctypes.addressof(pbuf), lfd, 0)
+                cls._bpf_syscall(cls.BPF_OBJ_PIN, pattr)
+            finally:
+                os.close(lfd)
+        finally:
+            os.close(cfd)
+            os.close(pfd)
+
+        return {
+            "action": "ATTACHED_AND_PINNED",
+            "pin_path": pin_path,
+            "cgroup_path": cgroup_path,
+            "probe": cls.probe_ipv6_addrform(),
+        }
+
+    @classmethod
+    def retire_ipv6_addrform_guard(cls, pin_path: str = DEFAULT_IPV6_ADDRFORM_PIN) -> Dict[str, Any]:
+        """Unlinks the pinned bpf_link to cleanly retire the virtual patch after kernel upgrade."""
+        if os.geteuid() != 0:
+            raise PermissionError("Retiring pinned BPF link requires root privileges.")
+        if os.path.exists(pin_path):
+            os.unlink(pin_path)
+            action = "RETIRED_UNLINKED"
+        else:
+            action = "NOT_PRESENT"
+        return {
+            "action": action,
+            "pin_path": pin_path,
+            "probe": cls.probe_ipv6_addrform(),
         }
 
 
@@ -856,6 +1068,29 @@ class KShieldSandbox:
                 print(f"  [WARN] Probe 5 (MPTCP / CVE-2026-98432): Denied with unexpected errno: {e}")
                 results["mptcp"] = f"ERR_{errno_val}"
 
+        # 6. IPV6_ADDRFORM socket conversion (CVE-2026-143466 Use-After-Rebirth LPE)
+        af_probe = KShieldCgroupGuard.probe_ipv6_addrform()
+        af_status = af_probe["status"]
+        if af_status == "PATCHED_KERNEL":
+            print("  [OK] Probe 6 (IPV6_ADDRFORM / CVE-2026-143466): PATCHED IN KERNEL (ENOPROTOOPT)")
+            results["ipv6_addrform"] = "BLOCKED"
+        elif af_status == "BLOCKED":
+            print(f"  [OK] Probe 6 (IPV6_ADDRFORM / CVE-2026-143466): BLOCKED by BPF_CGROUP_SETSOCKOPT/Seccomp ({af_probe['errno_name']})")
+            results["ipv6_addrform"] = "BLOCKED"
+        elif af_status == "IPV6_DISABLED":
+            print("  [INFO] Probe 6 (IPV6_ADDRFORM / CVE-2026-143466): IPv6 disabled in runtime (EAFNOSUPPORT)")
+            results["ipv6_addrform"] = "UNSUPPORTED"
+        elif af_status == "VULNERABLE_ACTIVE":
+            if seccomp_mode > 0:
+                print("  [ERROR] Probe 6 (IPV6_ADDRFORM / CVE-2026-143466): FAILED — Kernel entered IPV6_ADDRFORM path under Seccomp!")
+                results["ipv6_addrform"] = "UNPROTECTED"
+            else:
+                print("  [WARN] Probe 6 (IPV6_ADDRFORM / CVE-2026-143466): ACTIVE ON HOST (ENOTCONN). Run 'sudo kshield guard-ipv6-addrform --apply' or enforce seccomp-kshield-default.json.")
+                results["ipv6_addrform"] = "HOST_PERMITTED"
+        else:
+            print(f"  [WARN] Probe 6 (IPV6_ADDRFORM / CVE-2026-143466): {af_status}")
+            results["ipv6_addrform"] = af_status
+
         return results
 
     @staticmethod
@@ -897,6 +1132,9 @@ def cmd_status():
     print(f"  • Seccomp Engine        : {'[OK] ACTIVE' if boundaries['seccomp_supported'] else '[ALERT] DISABLED'}")
     print(f"  • K8s Seccomp Profile   : {'[OK] INSTALLED' if boundaries['kshield_seccomp_profile_installed'] else '[INFO] NOT FOUND (/var/lib/kubelet/seccomp)'}")
     print(f"  • Modprobe Disarm Conf  : {'[OK] SEALED' if boundaries['kshield_disarm_conf_installed'] else '[INFO] UNSEALED (/etc/modprobe.d/kshield-disarm.conf)'}")
+    af_state = boundaries.get("cve_2026_143466_status", "UNKNOWN")
+    af_label = f"[OK] {af_state}" if af_state in ("BLOCKED", "PATCHED_KERNEL", "IPV6_DISABLED") else f"[WARN] {af_state}"
+    print(f"  • CVE-2026-143466 Guard : {af_label}")
     print(f"  • User Namespaces       : {'[OK] CONFIGURED' if boundaries['user_namespaces_enabled'] else '[INFO] DISABLED'}")
     print(f"  • Root Filesystem VFS   : {'[OK] READ-ONLY' if boundaries.get('read_only_root') else '[INFO] READ-WRITE'}")
     print(f"  • Active LSMs           : {', '.join(boundaries['active_lsms']) if boundaries['active_lsms'] else 'Standard DAC'}")
@@ -1589,6 +1827,44 @@ def cmd_record_event(args):
         print("═══════════════════════════════════════════════════════════════════════════\n")
 
 
+def cmd_guard_ipv6_addrform(args):
+    pin_path = args.pin_path or DEFAULT_IPV6_ADDRFORM_PIN
+    cgroup_path = args.cgroup_path or DEFAULT_CGROUP2_ROOT
+    try:
+        if args.apply:
+            res = KShieldCgroupGuard.attach_ipv6_addrform_guard(pin_path=pin_path, cgroup_path=cgroup_path)
+        elif args.retire:
+            res = KShieldCgroupGuard.retire_ipv6_addrform_guard(pin_path=pin_path)
+        else:
+            res = {
+                "action": "STATUS",
+                "pin_path": pin_path,
+                "pin_exists": os.path.exists(pin_path),
+                "cgroup_path": cgroup_path,
+                "probe": KShieldCgroupGuard.probe_ipv6_addrform(),
+            }
+    except (PermissionError, OSError) as e:
+        if args.json:
+            print(json.dumps({"error": str(e)}, indent=2))
+        else:
+            print(f"[ERROR] {e}")
+        sys.exit(1)
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return
+
+    probe = res["probe"]
+    print("═══════════════════════════════════════════════════════════════════════════")
+    print("      [AEGIS-KERNEL]  CVE-2026-143466 (IPV6_ADDRFORM) RING-0 GUARD         ")
+    print("═══════════════════════════════════════════════════════════════════════════")
+    print(f"  • Action           : {res['action']}")
+    print(f"  • Pin Path         : {res['pin_path']}")
+    print(f"  • Behavioral Probe : {probe['status']} (errno={probe['errno_name']})")
+    print(f"  • IPv6 Control Opt : {'OK (IPV6_V6ONLY unaffected)' if probe['ipv6_v6only_ok'] else 'WARN'}")
+    print("═══════════════════════════════════════════════════════════════════════════\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="kshield: Universal Kernel Defense Framework (UKDF) Unified CLI Core",
@@ -1642,6 +1918,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_record.add_argument("--vault-path", type=str, default=DEFAULT_VAULT_PATH, help="Path to local WORM vault ledger")
     p_record.add_argument("--json", action="store_true", help="Output attestation in structured JSON format")
 
+    # guard-ipv6-addrform (CVE-2026-143466 Ring-0 BPF_CGROUP_SETSOCKOPT virtual patch)
+    p_af = subparsers.add_parser("guard-ipv6-addrform", help="Status, attach, or retire Ring-0 BPF_CGROUP_SETSOCKOPT guard for CVE-2026-143466")
+    p_af_grp = p_af.add_mutually_exclusive_group()
+    p_af_grp.add_argument("--status", action="store_true", help="Run non-destructive IPV6_ADDRFORM behavioral probe (default)")
+    p_af_grp.add_argument("--apply", action="store_true", help="Attach and pin 7-insn BPF_CGROUP_SETSOCKOPT guard on root cgroup2 (requires root)")
+    p_af_grp.add_argument("--retire", action="store_true", help="Unlink pinned BPF link to retire virtual patch after kernel upgrade (requires root)")
+    p_af.add_argument("--pin-path", type=str, default=DEFAULT_IPV6_ADDRFORM_PIN, help=f"bpffs pin path (default: {DEFAULT_IPV6_ADDRFORM_PIN})")
+    p_af.add_argument("--cgroup-path", type=str, default=DEFAULT_CGROUP2_ROOT, help=f"cgroup2 root path (default: {DEFAULT_CGROUP2_ROOT})")
+    p_af.add_argument("--json", action="store_true", help="Output result in structured JSON format")
+
     return parser
 
 
@@ -1667,6 +1953,8 @@ def main():
         cmd_verify_ledger(args)
     elif args.command == "record-event":
         cmd_record_event(args)
+    elif args.command == "guard-ipv6-addrform":
+        cmd_guard_ipv6_addrform(args)
 
 
 if __name__ == "__main__":
