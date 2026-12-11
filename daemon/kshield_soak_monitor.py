@@ -76,16 +76,27 @@ class KShieldSoakMonitor:
         # 2. Remote Witness Telemetry
         witness_res = KShieldLedger.query_remote_witness()
 
-        # 3. Consensus Computation
+        # 3. Consensus Computation (Fail-Closed: require valid primary, healthy witness, and non-empty hashes)
+        primary_valid = bool(vault_res.get("valid", False))
         l_idx = vault_res.get("head_index", 0)
         w_idx = witness_res.get("head_index", 0)
-        l_hash = vault_res.get("head_hash", "")
-        w_hash = witness_res.get("head_hash", "")
+        l_hash = str(vault_res.get("head_hash", "") or "")
+        w_hash = str(witness_res.get("head_hash", "") or "")
         w_status = witness_res.get("status", "UNKNOWN")
 
-        drift = abs(l_idx - w_idx)
-        hash_match = (l_hash == w_hash)
-        consensus_ok = (drift <= ALERT_DRIFT_THRESHOLD) and (w_status == "HEALTHY")
+        endpoints_ready = primary_valid and (w_status == "HEALTHY") and bool(l_hash) and bool(w_hash)
+        drift = abs(l_idx - w_idx) if endpoints_ready else -1
+        hash_match = endpoints_ready and (l_hash == w_hash)
+        attested = endpoints_ready and (drift == 0) and hash_match
+        consensus_ok = endpoints_ready and (drift <= ALERT_DRIFT_THRESHOLD) and (drift > 0 or hash_match)
+        if not endpoints_ready:
+            c_status = "UNVERIFIED"
+        elif attested:
+            c_status = "ATTESTED"
+        elif drift > 0 and drift <= ALERT_DRIFT_THRESHOLD:
+            c_status = "CONVERGENT"
+        else:
+            c_status = "DIVERGENT"
 
         # 4. Micro-benchmark Syscall Latency
         latency_ns = KShieldSandbox.benchmark_latency(benchmark_iterations)
@@ -99,7 +110,7 @@ class KShieldSoakMonitor:
             "primary": {
                 "head_index": l_idx,
                 "head_hash": l_hash,
-                "valid": vault_res.get("valid", False),
+                "valid": primary_valid,
                 "total_records": vault_res.get("count", 0)
             },
             "witness": {
@@ -110,10 +121,10 @@ class KShieldSoakMonitor:
                 "reorder_buffer_size": witness_res.get("reorder_buffer_size", 0)
             },
             "consensus": {
-                "attested": (drift == 0 and hash_match),
+                "attested": attested,
                 "index_drift": drift,
                 "hash_match": hash_match,
-                "status": "ATTESTED" if (drift == 0 and hash_match) else ("CONVERGENT" if drift <= ALERT_DRIFT_THRESHOLD else "DIVERGENT")
+                "status": c_status
             },
             "syscall_latency_ns": round(latency_ns, 2),
             "host_metrics": host_telemetry
@@ -186,7 +197,13 @@ asyncio.run(send())
         elapsed_hours = elapsed_sec / 3600.0
 
         total_samples = len(samples)
-        attested_samples = sum(1 for s in samples if s.get("consensus", {}).get("attested"))
+        attested_samples = sum(
+            1 for s in samples
+            if s.get("primary", {}).get("valid")
+            and s.get("witness", {}).get("status") == "HEALTHY"
+            and bool(s.get("primary", {}).get("head_hash"))
+            and s.get("consensus", {}).get("attested")
+        )
         consensus_uptime = (attested_samples / total_samples) * 100.0
 
         latencies = [s["syscall_latency_ns"] for s in samples if "syscall_latency_ns" in s]
@@ -198,7 +215,12 @@ asyncio.run(send())
         variance = sum((x - avg_lat) ** 2 for x in latencies) / max(len(latencies), 1)
         std_dev = math.sqrt(variance)
 
-        max_drift = max(s.get("consensus", {}).get("index_drift", 0) for s in samples)
+        valid_drifts = [
+            s.get("consensus", {}).get("index_drift", -1)
+            for s in samples
+            if s.get("consensus", {}).get("index_drift", -1) >= 0
+        ]
+        max_drift = max(valid_drifts) if valid_drifts else 0
         start_block = first_sample.get("primary", {}).get("head_index", 0)
         end_block = last_sample.get("primary", {}).get("head_index", 0)
         blocks_logged = max(end_block - start_block, 0)

@@ -27,6 +27,14 @@ loader = SourceFileLoader("kshield", KSHIELD_PATH)
 spec = spec_from_loader("kshield", loader)
 kshield = module_from_spec(spec)
 loader.exec_module(kshield)
+sys.modules["kshield"] = kshield
+
+# Dynamically import daemon/kshield_soak_monitor.py
+SOAK_PATH = os.path.join(REPO_ROOT, "daemon", "kshield_soak_monitor.py")
+soak_loader = SourceFileLoader("kshield_soak_monitor", SOAK_PATH)
+soak_spec = spec_from_loader("kshield_soak_monitor", soak_loader)
+kshield_soak = module_from_spec(soak_spec)
+soak_loader.exec_module(kshield_soak)
 
 # Dynamically import daemon/kshield_publisher.py
 PUBLISHER_PATH = os.path.join(REPO_ROOT, "daemon", "kshield_publisher.py")
@@ -699,6 +707,94 @@ class TestWitnessNotary(unittest.TestCase):
         self.assertTrue(witness.desynchronized)
         with open(self.status_file, "r", encoding="utf-8") as f:
             self.assertEqual(json.load(f)["status"], "DESYNCHRONIZED")
+
+
+class TestSoakMonitorFailClosed(unittest.TestCase):
+    """Validates fail-closed dual-witness consensus gating against vacuous empty-hash equality."""
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp(prefix="kshield_soak_test_")
+        self.ts_file = os.path.join(self.test_dir, "soak_timeseries.jsonl")
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def _run_mocked_sample(self, vault_res, witness_res):
+        orig_verify = kshield_soak.KShieldLedger.verify_local_vault
+        orig_witness = kshield_soak.KShieldLedger.query_remote_witness
+        orig_bench = kshield_soak.KShieldSandbox.benchmark_latency
+        alerts = []
+        mon = kshield_soak.KShieldSoakMonitor(timeseries_path=self.ts_file)
+        mon._emit_divergence_alert = lambda s: alerts.append(s)
+        try:
+            kshield_soak.KShieldLedger.verify_local_vault = classmethod(lambda cls, *a, **kw: vault_res)
+            kshield_soak.KShieldLedger.query_remote_witness = classmethod(lambda cls, *a, **kw: witness_res)
+            kshield_soak.KShieldSandbox.benchmark_latency = staticmethod(lambda *a, **kw: 950.0)
+            sample = mon.record_sample(benchmark_iterations=10)
+        finally:
+            kshield_soak.KShieldLedger.verify_local_vault = orig_verify
+            kshield_soak.KShieldLedger.query_remote_witness = orig_witness
+            kshield_soak.KShieldSandbox.benchmark_latency = orig_bench
+        return sample, alerts, mon
+
+    def test_dual_unreachable_fails_closed_unverified(self):
+        """Verifies empty hashes and unreachable witness never produce vacuous ATTESTED consensus."""
+        sample, alerts, _ = self._run_mocked_sample(
+            {"valid": False, "error": "Vault missing"},
+            {"status": "UNREACHABLE", "error": "SSH timeout"},
+        )
+        self.assertFalse(sample["primary"]["valid"])
+        self.assertFalse(sample["consensus"]["attested"])
+        self.assertFalse(sample["consensus"]["hash_match"])
+        self.assertEqual(sample["consensus"]["status"], "UNVERIFIED")
+        self.assertEqual(sample["consensus"]["index_drift"], -1)
+        self.assertEqual(len(alerts), 1)
+
+    def test_valid_matching_quorum_is_attested(self):
+        """Verifies valid primary + healthy witness with identical non-empty hashes attests cleanly."""
+        h = "a" * 64
+        sample, alerts, _ = self._run_mocked_sample(
+            {"valid": True, "head_index": 4200000, "head_hash": h, "count": 4200001},
+            {"status": "HEALTHY", "head_index": 4200000, "head_hash": h, "dead_man_active": True},
+        )
+        self.assertTrue(sample["consensus"]["attested"])
+        self.assertTrue(sample["consensus"]["hash_match"])
+        self.assertEqual(sample["consensus"]["status"], "ATTESTED")
+        self.assertEqual(sample["consensus"]["index_drift"], 0)
+        self.assertEqual(len(alerts), 0)
+
+    def test_same_index_hash_mismatch_is_divergent(self):
+        """Verifies zero index drift with differing SHA-256 hashes triggers DIVERGENT alert."""
+        sample, alerts, _ = self._run_mocked_sample(
+            {"valid": True, "head_index": 100, "head_hash": "a" * 64, "count": 101},
+            {"status": "HEALTHY", "head_index": 100, "head_hash": "b" * 64, "dead_man_active": True},
+        )
+        self.assertFalse(sample["consensus"]["attested"])
+        self.assertFalse(sample["consensus"]["hash_match"])
+        self.assertEqual(sample["consensus"]["status"], "DIVERGENT")
+        self.assertEqual(len(alerts), 1)
+
+    def test_report_excludes_legacy_vacuous_attested_rows(self):
+        """Verifies generate_report discounts legacy invalid rows even if attested was recorded True."""
+        h = "c" * 64
+        rows = [
+            {"timestamp": 1000.0, "iso_time": "2026-01-01T00:00:00Z",
+             "primary": {"valid": True, "head_index": 10, "head_hash": h},
+             "witness": {"status": "HEALTHY", "head_index": 10, "head_hash": h, "dead_man_active": True},
+             "consensus": {"attested": True, "index_drift": 0, "hash_match": True},
+             "syscall_latency_ns": 1000.0, "host_metrics": {}},
+            {"timestamp": 1300.0, "iso_time": "2026-01-01T00:05:00Z",
+             "primary": {"valid": False, "head_index": 0, "head_hash": ""},
+             "witness": {"status": "UNREACHABLE", "head_index": 0, "head_hash": "", "dead_man_active": False},
+             "consensus": {"attested": True, "index_drift": 0, "hash_match": True},
+             "syscall_latency_ns": 1100.0, "host_metrics": {}},
+        ]
+        with open(self.ts_file, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+        mon = kshield_soak.KShieldSoakMonitor(timeseries_path=self.ts_file)
+        rep = mon.generate_report()
+        self.assertEqual(rep["consensus_uptime_pct"], 50.0)
 
 
 class TestBenchmarkHarness(unittest.TestCase):
