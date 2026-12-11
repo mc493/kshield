@@ -4,6 +4,7 @@
 [![CI](https://github.com/mc493/kshield/actions/workflows/ci.yml/badge.svg)](https://github.com/mc493/kshield/actions)
 [![Release](https://img.shields.io/github/v/tag/mc493/kshield?color=blue&label=Release)](https://github.com/mc493/kshield/releases)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![CVE: CVE-2026-143466](https://img.shields.io/badge/CVE-2026--143466%20(Use--After--Rebirth)-crimson.svg)](https://nvd.nist.gov/vuln/detail/CVE-2026-143466)
 [![CVE: CVE-2026-98432](https://img.shields.io/badge/CVE-2026--98432%20(MPTCP%20RCE)-red.svg)](https://nvd.nist.gov/vuln/detail/CVE-2026-98432)
 [![CVE: CVE-2024-1086](https://img.shields.io/badge/CVE-2024--1086%20(Netfilter)-darkred.svg)](https://nvd.nist.gov/vuln/detail/CVE-2024-1086)
 [![CVE: CVE-2026-53266](https://img.shields.io/badge/CVE-2026--53266%20(ebtables)-orange.svg)](https://nvd.nist.gov/)
@@ -162,7 +163,7 @@ sudo kshield guard-ipv6-addrform --apply
 sudo kshield guard-ipv6-addrform --retire
 ```
 
-### 7. Cross-Node Dual-Witness Streaming Bridge
+### 8. Cross-Node Dual-Witness Streaming Bridge
 ```bash
 # Primary Node: Forward newly committed blocks and 30s heartbeats to NATS
 sudo systemctl enable --now kshield-publisher
@@ -185,6 +186,10 @@ To maintain technical precision and prevent over-claiming, the Universal Kernel 
 
 | Target CVE / Primitive | Subsystem | Mitigation Category | Precise Defense Mechanism & Scope | Upstream Patch Status |
 | :--- | :--- | :--- | :--- | :--- |
+| **CVE-2026-143466** | IPv6 / TCP (`IPV6_ADDRFORM`) | **Category B** (Exploit-Path Prevention) | Attaches a verifier-proved 7-instruction `BPF_CGROUP_SETSOCKOPT` policy filter to root `cgroup2` (`/sys/fs/cgroup`) via `kshield guard-ipv6-addrform --apply` and enforces Seccomp `errnoRet: 92` (`ENOPROTOOPT`), rejecting obsolete `setsockopt(IPPROTO_IPV6=41, IPV6_ADDRFORM=1)` before `do_ipv6_setsockopt()` executes across both host processes and containers (no user namespace required for exploitation). | Bridges vendor gap until upstream removal lands (`>= 6.1.194`, `6.6.164`, `6.12.121`, `6.18.67`, `7.3.8`); clean unlink-to-retire via `--retire`. |
+| **CVE-2026-98432** | IPv4 / Multipath TCP (`mptcp`) | **Category B** (Exploit-Path Prevention) | Enforces `net.mptcp.enabled = 0` via volatile `/run/sysctl.d` + live `/proc/sys` assertion and blocks `socket(..., IPPROTO_MPTCP=262)` at the Seccomp boundary, neutralizing remote and local MPTCP UAF chains. | Complements upstream MPTCP kernel patches with zero-downtime protocol disarmament. |
+| **CVE-2026-53266** | Netfilter Bridging (`ebtables`) | **Category B** (Exploit-Path Prevention) | Evicts resident `ebt*` modules from kernel RAM and installs `/bin/true` loader overrides via `/run/modprobe.d/kshield-disarm.conf`, blocking bridge ARP table corruption entrypoints. | Does not replace upstream Netfilter patches if `ebtables` is compiled built-in (`CONFIG_*=y`). |
+| **CVE-2025-39964** | Crypto Netlink (`AF_ALG`) | **Category B** (Exploit-Path Prevention) | Synchronously rejects `socket(AF_ALG=38, ...)` at the Seccomp boundary (`SCMP_ACT_ERRNO`) prior to Ring-0 crypto socket allocation inside container workloads. | Complete attack-surface elimination for Seccomp-confined workloads. |
 | **CVE-2024-1086** | `nf_tables` / netlink | **Category B** (Exploit-Path Prevention) | Disarms reachable Netfilter module loaders via `/bin/true` overrides. On standalone hosts (`--profile strict-host`), disables unprivileged user namespaces (`user.max_user_namespaces = 0`) to prevent unprivileged acquisition of `CAP_NET_ADMIN` via `clone(CLONE_NEWUSER)`. On container hosts (`--profile container-host`), user namespaces are preserved for rootless container isolation (`hostUsers: false`) while Netfilter entrypoints are restricted via loader sealing and Seccomp filters. | Does not replace upstream `nf_tables` double-free patch. |
 | **CVE-2022-2602** | `io_uring` | **Category B** (Exploit-Path Prevention) | Dropping `io_uring_setup`, `io_uring_enter`, and `io_uring_register` at the Seccomp boundary severs the entire `io_uring` subsystem for container workloads, rendering all current and future `io_uring` primitives unreachable. | Complete attack-surface elimination for sandboxed workloads. |
 | **CVE-2022-0185** | `fsopen` / `legacy_parse_param` | **Category B** (Exploit-Path Prevention) | Redirects on-demand loading of legacy filesystem modules (`cramfs`, `hfsplus`, `gfs2`, `jffs2`) via `/bin/true`, preventing exploitation paths that rely on loading these modules. | Built-in filesystems (`CONFIG_*=y`) require upstream patch. |
@@ -203,18 +208,19 @@ Tested, benchmarked, and continuously attested across production multi-architect
 | :--- | :--- | :--- | :--- |
 | **Linux Kernel Baseline** | Linux 7.x (Modern HWE) | Linux 6.8 (Enterprise LTS) | Linux 6.12 (ARM64 LTS) |
 | **Syscall Latency (`getpid`)** | **909.27 ns** | **1,509.73 ns** | **704.18 ns** |
-| **Targeted Exploit Probes** | **5 / 5 Blocked (100% of tested probes)** | **5 / 5 Blocked (100% of tested probes)** | **5 / 5 Blocked (100% of tested probes)** |
+| **Targeted Exploit Probes** | **6 / 6 Blocked (100% of tested probes)** | **6 / 6 Blocked (100% of tested probes)** | **6 / 6 Blocked (100% of tested probes)** |
 | **Normal POSIX Workload** | **100% Operational (0 reg)** | **100% Operational (0 reg)** | **100% Operational (0 reg)** |
 | **Audit Score Improvement** | **74 ──> 90 (+16 pts)** | **78 ──> 92 (+14 pts)** | **46 ──> 60 (+14 pts)** |
 | **Ledger Attestation Rate** | **Reference: 70k+ rec/s** | **Streaming Notary** | **Local Observer** |
 
 > **Methodology and Scope:**  
-> The 5/5 benchmark measures resilience against the five specific attack primitives probed non-destructively by `kshield verify-sandbox`:
-> 1. `AF_ALG` netlink crypto socket allocation (`socket(AF_ALG, SOCK_SEQPACKET, 0)`)
+> The 6/6 benchmark measures resilience against the six specific attack primitives probed non-destructively by `kshield verify-sandbox`:
+> 1. `AF_ALG` netlink crypto socket allocation (`socket(AF_ALG, SOCK_SEQPACKET, 0)`) — Defangs CVE-2025-39964.
 > 2. `userfaultfd` unprivileged page fault trap initialization (`syscall(NR_userfaultfd, ...)`)
-> 3. `io_uring_setup` ring creation (`syscall(NR_io_uring_setup, ...)`)
+> 3. `io_uring_setup` ring creation (`syscall(NR_io_uring_setup, ...)`) — Defangs CVE-2022-2602.
 > 4. `kexec_load` kernel image injection (`syscall(NR_kexec_load, ...)`)  
 > 5. `MPTCP` Multipath TCP socket allocation (`socket(AF_INET, SOCK_STREAM, 262)`) — Defangs CVE-2026-98432 remote root attack surface.  
+> 6. `IPV6_ADDRFORM` socket address-family conversion (`setsockopt(IPPROTO_IPV6, 1, AF_INET)`) — Defangs CVE-2026-143466 (*Use-After-Rebirth* LPE) at Ring-0 (`BPF_CGROUP_SETSOCKOPT`) and Seccomp (`ENOPROTOOPT`).  
 > This asserts that configured Seccomp boundaries and sysctl gates are functioning as specified. It is not an assertion of generic immunity against all possible kernel vulnerabilities.
 > High-throughput attestation benchmarks (70,000+ records/sec) reflect reference enterprise deployments backed by asynchronous compiled storage daemons. The standalone Python standard-library implementation executes cryptographic ledger verification with sub-millisecond per-block latency (~770,000 syscall evaluation cycles/sec per core).
 
@@ -298,7 +304,7 @@ sudo kshield restore --snapshot-id 20260924_204512
 
 ## Automated Test Suite & Verification Matrix
 
-The repository includes a comprehensive 28-test verification suite with zero external dependencies, validating all core sub-engines:
+The repository includes a comprehensive 36-test verification suite with zero external dependencies, validating all core sub-engines:
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -309,9 +315,12 @@ python3 -m unittest discover -s tests -v
 | `TestSysctlConfiguration` | Asserts baseline parameter generation across `container-host` and `strict-host` profiles. |
 | `TestModprobeConfiguration` | Validates `/bin/true` loader redirections and module blacklisting logic. |
 | `TestPostureScoring` | Verifies score boundary clamping [0, 100], calculation math, and deduction weights. |
-| `TestSeccompProfileIntegrity` | Asserts JSON schema validity, default allow policy (`SCMP_ACT_ALLOW`), and blocked syscall filtering (`AF_ALG`, `io_uring_*`, `userfaultfd`, `kexec_load`). |
+| `TestSeccompProfileIntegrity` | Asserts JSON schema validity, default allow policy (`SCMP_ACT_ALLOW`), and blocked syscall filtering (`AF_ALG`, `MPTCP`, `IPV6_ADDRFORM`, `io_uring_*`, `userfaultfd`, `kexec_load`). |
+| `TestIpv6AddrformGuard` | Verifies exact 7-instruction `BPF_CGROUP_SETSOCKOPT` bytecode invariants, non-destructive `IPV6_ADDRFORM` / `IPV6_V6ONLY` behavioral oracle, and CLI flags. |
+| `TestSandboxProbing` | Validates non-destructive `MPTCP` (CVE-2026-98432) and `IPV6_ADDRFORM` (CVE-2026-143466) probe execution. |
 | `TestLedgerIntegrity` | Validates WORM SHA-256 sequential hash chaining, POSIX advisory file locking concurrency across parallel threads, and tamper detection. |
 | `TestPublisherBridge` | Validates bounded $O(1)$ tail-seeking, at-least-once read offset backpressure upon transport drops, and retry resilience. |
+| `TestWitnessNotary` | Validates $O(1)$ tail-seek baseline loading, reorder window draining, hash divergence, and epoch rotation detection. |
 | `TestWatchdogNetwork` | Tests RFC 1035 wire-level DNS query checks, TCP L4 gateway probing, and socket creation. |
 | `TestBenchmarkHarness` | Validates the existence, structural integrity, and execution permissions of Dockerfile and shell reproduction harnesses. |
 | `TestCliParsing` | Validates CLI argument structures, defaults, and subcommand flag parsing. |
