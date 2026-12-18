@@ -100,27 +100,27 @@
 
 ## Top Referring Domains
 
-| Referrer | Views (Total) | Visitors (Unique) |
-| :--- | :---: | :---: |
-| **github.com** | 43 | 11 |
-| **Google** | 2 | 2 |
-| **jira-stg.checkpoint.com** | 2 | 1 |
-| **cve.now** | 1 | 1 |
-| **jira-dc.paloaltonetworks.com** | 1 | 1 |
-| **org.telegram.messenger** | 1 | 1 |
-| **org.telegram.plus** | 1 | 1 |
-| **sumbar.desaangke138.asia** | 1 | 1 |
-| **t.me** | 1 | 1 |
-| **teams.public.onecdn.static.microsoft** | 1 | 1 |
-| **threatpulse.appstackshop.com** | 1 | 1 |
-| **x.threatbook.com** | 1 | 1 |
-| **xsa.numatech.ru** | 1 | 1 |
+| Referrer | Peak Views (14d) | Peak Visitors (14d) | First Seen | Last Seen |
+| :--- | :---: | :---: | :---: | :---: |
+| **github.com** | 56 | 27 | `2026-11-13` | `2026-12-18` |
+| **t.me** | 8 | 6 | `2026-11-13` | `2026-11-18` |
+| **xsa.numatech.ru** | 5 | 4 | `2026-11-13` | `2026-12-08` |
+| **Google** | 2 | 2 | `2026-12-16` | `2026-12-16` |
+| **x.threatbook.com** | 2 | 2 | `2026-11-13` | `2026-11-18` |
+| **jira-stg.checkpoint.com** | 2 | 1 | `2026-12-16` | `2026-12-16` |
+| **cve.now** | 1 | 1 | `2026-12-14` | `2026-12-14` |
+| **jira-dc.paloaltonetworks.com** | 1 | 1 | `2026-12-13` | `2026-12-13` |
+| **org.telegram.messenger** | 1 | 1 | `2026-11-13` | `2026-11-13` |
+| **org.telegram.plus** | 1 | 1 | `2026-11-13` | `2026-11-13` |
+| **sumbar.desaangke138.asia** | 1 | 1 | `2026-12-13` | `2026-12-13` |
+| **teams.public.onecdn.static.microsoft** | 1 | 1 | `2026-12-16` | `2026-12-16` |
+| **threatpulse.appstackshop.com** | 1 | 1 | `2026-11-13` | `2026-11-13` |
 
 ---
 
 > [!NOTE]
 > **Telemetry Ingestion Sources:**  
 > • **Web Beacon Hits (`hits.sh`):** Real-time visitor requests recorded directly when the repository README badge is rendered. Active and updated continuously.  
-> • **GitHub Traffic API (`/traffic/views`, `/traffic/clones`):** Internal GitHub web traffic and CLI clone counts. Ingestion via GitHub Actions requires repository secret `TRAFFIC_TOKEN` (PAT with `repo` scope) to bypass default CI token restrictions.
+> • **GitHub Traffic API (`/traffic/views`, `/traffic/clones`, `/traffic/popular/referrers`):** Internal GitHub web traffic, CLI clone counts, and rolling 14-day referrers (archived as monotonic high-water marks with `first_seen`/`last_seen` and daily snapshots to prevent 14-day window decay). Ingestion via GitHub Actions requires repository secret `TRAFFIC_TOKEN` (PAT with `repo` scope) to bypass default CI token restrictions.
 
 *Maintained by Autonomous Telemetry & Observability Engine.*

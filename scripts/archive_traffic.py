@@ -140,6 +140,7 @@ def main():
         "daily_views": {},
         "daily_clones": {},
         "daily_beacon_hits": {},
+        "daily_referrer_snapshots": {},
         "referrers": {}
     }
     
@@ -152,7 +153,13 @@ def main():
         except Exception as e:
             print(f"Warning: Could not parse existing history file: {e}")
 
-    for dict_key in ("daily_beacon_hits", "daily_views", "daily_clones", "referrers"):
+    for dict_key in (
+        "daily_beacon_hits",
+        "daily_views",
+        "daily_clones",
+        "daily_referrer_snapshots",
+        "referrers",
+    ):
         if not isinstance(history.get(dict_key), dict):
             history[dict_key] = {}
 
@@ -200,17 +207,13 @@ def main():
                 }
             print(f"  -> Merged {len(clones_data['clones'])} daily clone records from GitHub Traffic API")
 
-        # Referrers
+        # Referrers (rolling 14-day API: preserve monotonic peaks + daily snapshot)
         ref_url = f"https://api.github.com/repos/{REPO}/traffic/popular/referrers"
         ref_data = fetch_json(ref_url, token=TOKEN)
         if isinstance(ref_data, list):
-            for ref in ref_data:
-                name = ref.get("referrer", "unknown")
-                history["referrers"][name] = {
-                    "count": ref.get("count", 0),
-                    "uniques": ref.get("uniques", 0)
-                }
-            print(f"  -> Updated {len(ref_data)} referral sources")
+            observed_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+            updated_refs = merge_referrers(history, ref_data, observed_date)
+            print(f"  -> Updated {updated_refs} referral sources (monotonic peak + snapshot)")
     else:
         print("Notice: No GITHUB_TOKEN provided; skipping private traffic/views endpoints.")
 
@@ -226,6 +229,62 @@ def main():
     generate_markdown_summary(history, SUMMARY_FILE)
     print(f"Generated Markdown summary at {SUMMARY_FILE}")
     print("360° Traffic Archival Complete.")
+
+
+def merge_referrers(history: dict, ref_data: list, observed_date: str) -> int:
+    """
+    Merges GitHub's rolling 14-day /traffic/popular/referrers payload without
+    losing prior peaks when old views roll off the 14-day window.
+
+    Preserves backward-compatible top-level `count` and `uniques` as monotonic
+    14-day high-water marks while recording `last_14d_count`, `last_14d_uniques`,
+    `first_seen`, `last_seen`, and a raw daily snapshot under
+    `daily_referrer_snapshots[observed_date]`.
+    """
+    if not isinstance(ref_data, list):
+        return 0
+
+    referrers = history.get("referrers")
+    if not isinstance(referrers, dict):
+        referrers = {}
+        history["referrers"] = referrers
+
+    snapshots = history.get("daily_referrer_snapshots")
+    if not isinstance(snapshots, dict):
+        snapshots = {}
+        history["daily_referrer_snapshots"] = snapshots
+
+    day_snapshot = {}
+    for ref in ref_data:
+        if not isinstance(ref, dict):
+            continue
+        name = str(ref.get("referrer") or "unknown").strip() or "unknown"
+        cur_count = max(0, int(ref.get("count", 0) or 0))
+        cur_uniques = max(0, int(ref.get("uniques", 0) or 0))
+
+        prev = referrers.get(name)
+        if not isinstance(prev, dict):
+            prev = {}
+        prev_count = max(0, int(prev.get("count", 0) or 0))
+        prev_uniques = max(0, int(prev.get("uniques", 0) or 0))
+        first_seen = prev.get("first_seen") or observed_date
+
+        referrers[name] = {
+            "count": max(prev_count, cur_count),
+            "uniques": max(prev_uniques, cur_uniques),
+            "last_14d_count": cur_count,
+            "last_14d_uniques": cur_uniques,
+            "first_seen": first_seen,
+            "last_seen": observed_date,
+        }
+        day_snapshot[name] = {
+            "count": cur_count,
+            "uniques": cur_uniques,
+        }
+
+    if day_snapshot:
+        snapshots[observed_date] = day_snapshot
+    return len(day_snapshot)
 
 
 def generate_markdown_summary(history: dict, summary_path: str):
@@ -291,16 +350,25 @@ def generate_markdown_summary(history: dict, summary_path: str):
         f"",
         f"## Top Referring Domains",
         f"",
-        f"| Referrer | Views (Total) | Visitors (Unique) |",
-        f"| :--- | :---: | :---: |"
+        f"| Referrer | Peak Views (14d) | Peak Visitors (14d) | First Seen | Last Seen |",
+        f"| :--- | :---: | :---: | :---: | :---: |"
     ])
     
     referrers = history.get("referrers", {})
     if not referrers:
-        lines.append(f"| *No external referrers recorded yet (requires TRAFFIC_TOKEN)* | 0 | 0 |")
+        lines.append(f"| *No external referrers recorded yet (requires TRAFFIC_TOKEN)* | 0 | 0 | - | - |")
     else:
-        for ref_name, ref_data in sorted(referrers.items(), key=lambda x: x[1].get("count", 0), reverse=True):
-            lines.append(f"| **{ref_name}** | {ref_data.get('count', 0):,} | {ref_data.get('uniques', 0):,} |")
+        for ref_name, ref_data in sorted(
+            referrers.items(),
+            key=lambda x: (-int(x[1].get("count", 0)), -int(x[1].get("uniques", 0)), x[0].lower()),
+        ):
+            first_seen = ref_data.get("first_seen")
+            last_seen = ref_data.get("last_seen")
+            fs_str = f"`{first_seen}`" if first_seen else "-"
+            ls_str = f"`{last_seen}`" if last_seen else "-"
+            lines.append(
+                f"| **{ref_name}** | {int(ref_data.get('count', 0)):,} | {int(ref_data.get('uniques', 0)):,} | {fs_str} | {ls_str} |"
+            )
             
     lines.extend([
         f"",
@@ -309,7 +377,7 @@ def generate_markdown_summary(history: dict, summary_path: str):
         f"> [!NOTE]",
         f"> **Telemetry Ingestion Sources:**  ",
         f"> • **Web Beacon Hits (`hits.sh`):** Real-time visitor requests recorded directly when the repository README badge is rendered. Active and updated continuously.  ",
-        f"> • **GitHub Traffic API (`/traffic/views`, `/traffic/clones`):** Internal GitHub web traffic and CLI clone counts. Ingestion via GitHub Actions requires repository secret `TRAFFIC_TOKEN` (PAT with `repo` scope) to bypass default CI token restrictions.",
+        f"> • **GitHub Traffic API (`/traffic/views`, `/traffic/clones`, `/traffic/popular/referrers`):** Internal GitHub web traffic, CLI clone counts, and rolling 14-day referrers (archived as monotonic high-water marks with `first_seen`/`last_seen` and daily snapshots to prevent 14-day window decay). Ingestion via GitHub Actions requires repository secret `TRAFFIC_TOKEN` (PAT with `repo` scope) to bypass default CI token restrictions.",
         f"",
         f"*Maintained by Autonomous Telemetry & Observability Engine.*"
     ])

@@ -268,6 +268,7 @@
       "uniques": 20
     }
   },
+  "daily_referrer_snapshots": {},
   "daily_views": {
     "2026-10-30": {
       "count": 3,
@@ -469,55 +470,107 @@
   "referrers": {
     "Google": {
       "count": 2,
+      "first_seen": "2026-12-16",
+      "last_14d_count": 2,
+      "last_14d_uniques": 2,
+      "last_seen": "2026-12-16",
       "uniques": 2
     },
     "cve.now": {
       "count": 1,
+      "first_seen": "2026-12-14",
+      "last_14d_count": 1,
+      "last_14d_uniques": 1,
+      "last_seen": "2026-12-14",
       "uniques": 1
     },
     "github.com": {
-      "count": 43,
-      "uniques": 11
+      "count": 56,
+      "first_seen": "2026-11-13",
+      "last_14d_count": 43,
+      "last_14d_uniques": 11,
+      "last_seen": "2026-12-18",
+      "uniques": 27
     },
     "jira-dc.paloaltonetworks.com": {
       "count": 1,
+      "first_seen": "2026-12-13",
+      "last_14d_count": 1,
+      "last_14d_uniques": 1,
+      "last_seen": "2026-12-13",
       "uniques": 1
     },
     "jira-stg.checkpoint.com": {
       "count": 2,
+      "first_seen": "2026-12-16",
+      "last_14d_count": 2,
+      "last_14d_uniques": 1,
+      "last_seen": "2026-12-16",
       "uniques": 1
     },
     "org.telegram.messenger": {
       "count": 1,
+      "first_seen": "2026-11-13",
+      "last_14d_count": 1,
+      "last_14d_uniques": 1,
+      "last_seen": "2026-11-13",
       "uniques": 1
     },
     "org.telegram.plus": {
       "count": 1,
+      "first_seen": "2026-11-13",
+      "last_14d_count": 1,
+      "last_14d_uniques": 1,
+      "last_seen": "2026-11-13",
       "uniques": 1
     },
     "sumbar.desaangke138.asia": {
       "count": 1,
+      "first_seen": "2026-12-13",
+      "last_14d_count": 1,
+      "last_14d_uniques": 1,
+      "last_seen": "2026-12-13",
       "uniques": 1
     },
     "t.me": {
-      "count": 1,
-      "uniques": 1
+      "count": 8,
+      "first_seen": "2026-11-13",
+      "last_14d_count": 1,
+      "last_14d_uniques": 1,
+      "last_seen": "2026-11-18",
+      "uniques": 6
     },
     "teams.public.onecdn.static.microsoft": {
       "count": 1,
+      "first_seen": "2026-12-16",
+      "last_14d_count": 1,
+      "last_14d_uniques": 1,
+      "last_seen": "2026-12-16",
       "uniques": 1
     },
     "threatpulse.appstackshop.com": {
       "count": 1,
+      "first_seen": "2026-11-13",
+      "last_14d_count": 1,
+      "last_14d_uniques": 1,
+      "last_seen": "2026-11-13",
       "uniques": 1
     },
     "x.threatbook.com": {
-      "count": 1,
-      "uniques": 1
+      "count": 2,
+      "first_seen": "2026-11-13",
+      "last_14d_count": 1,
+      "last_14d_uniques": 1,
+      "last_seen": "2026-11-18",
+      "uniques": 2
     },
     "xsa.numatech.ru": {
-      "count": 1,
-      "uniques": 1
+      "count": 5,
+      "first_seen": "2026-11-13",
+      "last_14d_count": 1,
+      "last_14d_uniques": 1,
+      "last_seen": "2026-12-08",
+      "uniques": 4
     }
   },
   "repository": "mc493/kshield",
