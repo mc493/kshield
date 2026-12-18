@@ -1,5 +1,5 @@
 {
-  "badge_hits": 522,
+  "badge_hits": 527,
   "clones": [],
   "daily_beacon_hits": {
     "2026-09-27": 20,
@@ -72,7 +72,8 @@
     "2026-12-15": 15,
     "2026-12-16": 8,
     "2026-12-17": 3,
-    "2026-12-18": 6
+    "2026-12-18": 8,
+    "2026-12-19": 3
   },
   "daily_clones": {
     "2026-10-30": {
@@ -266,9 +267,48 @@
     "2026-12-16": {
       "count": 31,
       "uniques": 20
+    },
+    "2026-12-17": {
+      "count": 32,
+      "uniques": 16
     }
   },
-  "daily_referrer_snapshots": {},
+  "daily_referrer_snapshots": {
+    "2026-12-18": {
+      "Google": {
+        "count": 2,
+        "uniques": 2
+      },
+      "cve.now": {
+        "count": 1,
+        "uniques": 1
+      },
+      "github.com": {
+        "count": 43,
+        "uniques": 11
+      },
+      "jira-dc.paloaltonetworks.com": {
+        "count": 1,
+        "uniques": 1
+      },
+      "jira-stg.checkpoint.com": {
+        "count": 2,
+        "uniques": 1
+      },
+      "sumbar.desaangke138.asia": {
+        "count": 1,
+        "uniques": 1
+      },
+      "teams.public.onecdn.static.microsoft": {
+        "count": 1,
+        "uniques": 1
+      },
+      "xsa.numatech.ru": {
+        "count": 1,
+        "uniques": 1
+      }
+    }
+  },
   "daily_views": {
     "2026-10-30": {
       "count": 3,
@@ -461,11 +501,15 @@
     "2026-12-16": {
       "count": 5,
       "uniques": 3
+    },
+    "2026-12-17": {
+      "count": 11,
+      "uniques": 3
     }
   },
   "first_recorded": "2026-09-26T18:22:51.229513+00:00",
   "forks": 0,
-  "last_updated": "2026-12-18T03:33:46.218936+00:00",
+  "last_updated": "2026-12-18T18:57:06.234104+00:00",
   "open_issues": 0,
   "referrers": {
     "Google": {
@@ -473,7 +517,7 @@
       "first_seen": "2026-12-16",
       "last_14d_count": 2,
       "last_14d_uniques": 2,
-      "last_seen": "2026-12-16",
+      "last_seen": "2026-12-18",
       "uniques": 2
     },
     "cve.now": {
@@ -481,7 +525,7 @@
       "first_seen": "2026-12-14",
       "last_14d_count": 1,
       "last_14d_uniques": 1,
-      "last_seen": "2026-12-14",
+      "last_seen": "2026-12-18",
       "uniques": 1
     },
     "github.com": {
@@ -497,7 +541,7 @@
       "first_seen": "2026-12-13",
       "last_14d_count": 1,
       "last_14d_uniques": 1,
-      "last_seen": "2026-12-13",
+      "last_seen": "2026-12-18",
       "uniques": 1
     },
     "jira-stg.checkpoint.com": {
@@ -505,7 +549,7 @@
       "first_seen": "2026-12-16",
       "last_14d_count": 2,
       "last_14d_uniques": 1,
-      "last_seen": "2026-12-16",
+      "last_seen": "2026-12-18",
       "uniques": 1
     },
     "org.telegram.messenger": {
@@ -529,7 +573,7 @@
       "first_seen": "2026-12-13",
       "last_14d_count": 1,
       "last_14d_uniques": 1,
-      "last_seen": "2026-12-13",
+      "last_seen": "2026-12-18",
       "uniques": 1
     },
     "t.me": {
@@ -545,7 +589,7 @@
       "first_seen": "2026-12-16",
       "last_14d_count": 1,
       "last_14d_uniques": 1,
-      "last_seen": "2026-12-16",
+      "last_seen": "2026-12-18",
       "uniques": 1
     },
     "threatpulse.appstackshop.com": {
@@ -569,7 +613,7 @@
       "first_seen": "2026-11-13",
       "last_14d_count": 1,
       "last_14d_uniques": 1,
-      "last_seen": "2026-12-08",
+      "last_seen": "2026-12-18",
       "uniques": 4
     }
   },
