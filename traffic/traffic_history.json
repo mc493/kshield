@@ -1,5 +1,5 @@
 {
-  "badge_hits": 527,
+  "badge_hits": 531,
   "clones": [],
   "daily_beacon_hits": {
     "2026-09-27": 20,
@@ -73,7 +73,7 @@
     "2026-12-16": 8,
     "2026-12-17": 3,
     "2026-12-18": 8,
-    "2026-12-19": 3
+    "2026-12-19": 7
   },
   "daily_clones": {
     "2026-10-30": {
@@ -275,6 +275,40 @@
   },
   "daily_referrer_snapshots": {
     "2026-12-18": {
+      "Google": {
+        "count": 2,
+        "uniques": 2
+      },
+      "cve.now": {
+        "count": 1,
+        "uniques": 1
+      },
+      "github.com": {
+        "count": 43,
+        "uniques": 11
+      },
+      "jira-dc.paloaltonetworks.com": {
+        "count": 1,
+        "uniques": 1
+      },
+      "jira-stg.checkpoint.com": {
+        "count": 2,
+        "uniques": 1
+      },
+      "sumbar.desaangke138.asia": {
+        "count": 1,
+        "uniques": 1
+      },
+      "teams.public.onecdn.static.microsoft": {
+        "count": 1,
+        "uniques": 1
+      },
+      "xsa.numatech.ru": {
+        "count": 1,
+        "uniques": 1
+      }
+    },
+    "2026-12-19": {
       "Google": {
         "count": 2,
         "uniques": 2
@@ -509,7 +543,7 @@
   },
   "first_recorded": "2026-09-26T18:22:51.229513+00:00",
   "forks": 0,
-  "last_updated": "2026-12-18T18:57:06.234104+00:00",
+  "last_updated": "2026-12-19T03:29:02.366743+00:00",
   "open_issues": 0,
   "referrers": {
     "Google": {
@@ -517,7 +551,7 @@
       "first_seen": "2026-12-16",
       "last_14d_count": 2,
       "last_14d_uniques": 2,
-      "last_seen": "2026-12-18",
+      "last_seen": "2026-12-19",
       "uniques": 2
     },
     "cve.now": {
@@ -525,7 +559,7 @@
       "first_seen": "2026-12-14",
       "last_14d_count": 1,
       "last_14d_uniques": 1,
-      "last_seen": "2026-12-18",
+      "last_seen": "2026-12-19",
       "uniques": 1
     },
     "github.com": {
@@ -533,7 +567,7 @@
       "first_seen": "2026-11-13",
       "last_14d_count": 43,
       "last_14d_uniques": 11,
-      "last_seen": "2026-12-18",
+      "last_seen": "2026-12-19",
       "uniques": 27
     },
     "jira-dc.paloaltonetworks.com": {
@@ -541,7 +575,7 @@
       "first_seen": "2026-12-13",
       "last_14d_count": 1,
       "last_14d_uniques": 1,
-      "last_seen": "2026-12-18",
+      "last_seen": "2026-12-19",
       "uniques": 1
     },
     "jira-stg.checkpoint.com": {
@@ -549,7 +583,7 @@
       "first_seen": "2026-12-16",
       "last_14d_count": 2,
       "last_14d_uniques": 1,
-      "last_seen": "2026-12-18",
+      "last_seen": "2026-12-19",
       "uniques": 1
     },
     "org.telegram.messenger": {
@@ -573,7 +607,7 @@
       "first_seen": "2026-12-13",
       "last_14d_count": 1,
       "last_14d_uniques": 1,
-      "last_seen": "2026-12-18",
+      "last_seen": "2026-12-19",
       "uniques": 1
     },
     "t.me": {
@@ -589,7 +623,7 @@
       "first_seen": "2026-12-16",
       "last_14d_count": 1,
       "last_14d_uniques": 1,
-      "last_seen": "2026-12-18",
+      "last_seen": "2026-12-19",
       "uniques": 1
     },
     "threatpulse.appstackshop.com": {
@@ -613,7 +647,7 @@
       "first_seen": "2026-11-13",
       "last_14d_count": 1,
       "last_14d_uniques": 1,
-      "last_seen": "2026-12-18",
+      "last_seen": "2026-12-19",
       "uniques": 4
     }
   },
