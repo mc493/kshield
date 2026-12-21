@@ -17,13 +17,13 @@ import sys
 import time
 import json
 import math
-import shutil
+import asyncio
 import argparse
-import subprocess
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kshield import KShieldLedger, KShieldSandbox
+from kshield_nats import publish_json as _publish_nats_json
 
 TIMESERIES_PATH = os.getenv("KSHIELD_SOAK_TIMESERIES", "/var/log/kshield/soak_timeseries.jsonl")
 DEFAULT_INTERVAL_SEC = 300  # 5 minutes
@@ -147,27 +147,25 @@ class KShieldSoakMonitor:
                 "source": "KShieldSoakSentinel",
                 "severity": "CRITICAL",
                 "event_type": "CONSENSUS_DIVERGENCE",
-                "message": f"[ALERT] SOAK ALERT: Dual-witness drift exceeded threshold! Drift={sample['consensus']['index_drift']} blocks. HashMatch={sample['consensus']['hash_match']}",
+                "message": (
+                    f"[ALERT] SOAK ALERT: Dual-witness drift exceeded threshold! "
+                    f"Drift={sample['consensus']['index_drift']} blocks. "
+                    f"HashMatch={sample['consensus']['hash_match']}"
+                ),
                 "timestamp": sample["timestamp"],
-                "sample": sample
+                "sample": sample,
             }
-            # Use current python executable to emit via NATS
             nats_url = os.getenv("NATS_URL", "nats://127.0.0.1:4222")
             alert_topic = os.getenv("KSHIELD_ALERT_TOPIC", "kshield.security.alert")
-            cmd = [
-                sys.executable,
-                "-c",
-                f"""
-import nats, asyncio, json
-async def send():
-    nc = await nats.connect("{nats_url}")
-    await nc.publish("{alert_topic}", json.dumps({json.dumps(payload)}).encode())
-    await nc.flush()
-    await nc.close()
-asyncio.run(send())
-"""
-            ]
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            asyncio.run(
+                _publish_nats_json(
+                    alert_topic,
+                    payload,
+                    servers=nats_url,
+                    name="kshield-soak-alert",
+                    connect_timeout=3.0,
+                )
+            )
         except Exception:
             pass
 

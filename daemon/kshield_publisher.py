@@ -20,7 +20,9 @@ import json
 import asyncio
 import signal
 import logging
-from typing import Dict, Any, Optional
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from kshield_nats import KShieldNatsTlsError, connect_nats as _connect_nats_transport
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,24 +52,25 @@ class KShieldPublisher:
         self.file_pos = 0
 
     async def connect_nats(self):
-        """Establishes resilient connection to the NATS message plane."""
-        try:
-            import nats
-        except ImportError:
-            logger.error("nats-py package not installed. Install requirements via daemon/requirements.txt.")
-            sys.exit(1)
-
+        """Establishes resilient connection to the NATS message plane (TLS 1.3 / mTLS aware)."""
         while self.running:
             try:
                 logger.info(f"Connecting to NATS at {self.nats_url}...")
-                self.nc = await nats.connect(
-                    servers=[self.nats_url],
+                self.nc = await _connect_nats_transport(
+                    servers=self.nats_url,
+                    name=f"kshield-publisher-{NODE_ID}",
                     connect_timeout=5,
                     reconnect_time_wait=2,
-                    max_reconnect_attempts=-1
+                    max_reconnect_attempts=-1,
                 )
                 logger.info(f"Connected to NATS ({self.nats_url}) successfully.")
                 break
+            except ImportError:
+                logger.error("nats-py package not installed. Install requirements via daemon/requirements.txt.")
+                sys.exit(1)
+            except KShieldNatsTlsError as tls_err:
+                logger.critical(f"Fail-closed NATS TLS configuration error: {tls_err}")
+                sys.exit(1)
             except Exception as e:
                 logger.warning(f"NATS connection failed: {e}. Retrying in 5 seconds...")
                 await asyncio.sleep(5)

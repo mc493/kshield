@@ -50,5 +50,6 @@ jobs:
         run: |
           python3 bin/kshield status
           python3 bin/kshield audit --json
+          python3 bin/kshield verify-patch --json
           python3 bin/kshield disarm --dry-run --profile container-host
           python3 bin/kshield disarm --dry-run --profile strict-host

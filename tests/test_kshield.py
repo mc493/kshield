@@ -7,14 +7,18 @@ integrity, snapshot attestation, posture scoring, and seccomp profile validity.
 Zero external dependencies: relies exclusively on Python standard library unittest.
 """
 
+import io
 import os
 import sys
+import ssl
 import json
 import shutil
 import tempfile
 import hashlib
 import unittest
 import asyncio
+import contextlib
+import subprocess
 import concurrent.futures
 from importlib.machinery import SourceFileLoader
 from importlib.util import spec_from_loader, module_from_spec
@@ -28,6 +32,14 @@ spec = spec_from_loader("kshield", loader)
 kshield = module_from_spec(spec)
 loader.exec_module(kshield)
 sys.modules["kshield"] = kshield
+
+# Dynamically import daemon/kshield_nats.py first so all daemons share one module object
+NATS_HELPER_PATH = os.path.join(REPO_ROOT, "daemon", "kshield_nats.py")
+nats_loader = SourceFileLoader("kshield_nats", NATS_HELPER_PATH)
+nats_spec = spec_from_loader("kshield_nats", nats_loader)
+kshield_nats = module_from_spec(nats_spec)
+nats_loader.exec_module(kshield_nats)
+sys.modules["kshield_nats"] = kshield_nats
 
 # Dynamically import daemon/kshield_soak_monitor.py
 SOAK_PATH = os.path.join(REPO_ROOT, "daemon", "kshield_soak_monitor.py")
@@ -457,6 +469,23 @@ class TestCliParsing(unittest.TestCase):
         self.assertEqual(args.topic, "sec.alert")
         self.assertEqual(args.data, '{"level": "high"}')
 
+    def test_verify_patch_command_defaults_and_flags(self):
+        """Verifies verify-patch subcommand defaults and strict/immutable-root flags."""
+        defaults = self.parser.parse_args(["verify-patch"])
+        self.assertEqual(defaults.command, "verify-patch")
+        self.assertFalse(defaults.expect_ro_root)
+        self.assertFalse(defaults.strict)
+        self.assertEqual(defaults.max_findings, 50)
+        self.assertFalse(defaults.json)
+
+        custom = self.parser.parse_args([
+            "verify-patch", "--expect-ro-root", "--strict", "--max-findings", "25", "--json"
+        ])
+        self.assertTrue(custom.expect_ro_root)
+        self.assertTrue(custom.strict)
+        self.assertEqual(custom.max_findings, 25)
+        self.assertTrue(custom.json)
+
 
 class TestWatchdogNetwork(unittest.TestCase):
     """Validates watchdog Layer 4 link probes and DNS resolution fallbacks."""
@@ -823,6 +852,328 @@ class TestBenchmarkHarness(unittest.TestCase):
         self.assertIn("--security-opt", content)
         self.assertIn("seccomp-kshield-default.json", content)
         self.assertIn("verify-sandbox", content)
+
+
+class TestKShieldNatsTls(unittest.TestCase):
+    """Validates fail-closed NATS TLS 1.3 / mTLS transport helper, daemon wiring, and unit hygiene."""
+
+    _ENV_KEYS = (
+        "NATS_URL",
+        "NATS_TLS_ENABLED",
+        "NATS_TLS_CA",
+        "NATS_TLS_CERT",
+        "NATS_TLS_KEY",
+        "NATS_TLS_SERVER_NAME",
+    )
+
+    def setUp(self):
+        self._saved_env = {k: os.environ.get(k) for k in self._ENV_KEYS}
+        for k in self._ENV_KEYS:
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        for k, v in self._saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_default_plaintext_without_tls_env(self):
+        """Verifies clean environment preserves plaintext default without requiring TLS assets."""
+        self.assertIsNone(kshield_nats.build_ssl_context())
+        self.assertEqual(kshield_nats.resolve_servers(), ["nats://127.0.0.1:4222"])
+
+    def test_resolve_servers_upgrades_scheme_when_tls_enabled(self):
+        """Verifies comma-separated nats:// URLs upgrade cleanly to tls:// when TLS is active."""
+        raw = "nats://10.0.0.1:4222, nats://10.0.0.2:4222, tls://10.0.0.3:4222"
+        self.assertEqual(
+            kshield_nats.resolve_servers(raw, tls_enabled=False),
+            ["nats://10.0.0.1:4222", "nats://10.0.0.2:4222", "tls://10.0.0.3:4222"],
+        )
+        self.assertEqual(
+            kshield_nats.resolve_servers(raw, tls_enabled=True),
+            ["tls://10.0.0.1:4222", "tls://10.0.0.2:4222", "tls://10.0.0.3:4222"],
+        )
+
+    def test_fail_closed_missing_ca_or_nonexistent_path(self):
+        """Verifies TLS fails closed when required without CA or with an unreadable CA path."""
+        with self.assertRaises(kshield_nats.KShieldNatsTlsError):
+            kshield_nats.build_ssl_context(require_tls=True)
+
+        os.environ["NATS_TLS_ENABLED"] = "true"
+        with self.assertRaises(kshield_nats.KShieldNatsTlsError):
+            kshield_nats.build_ssl_context()
+
+        os.environ.pop("NATS_TLS_ENABLED", None)
+        with self.assertRaises(kshield_nats.KShieldNatsTlsError):
+            kshield_nats.build_ssl_context(ca_file="/nonexistent/kshield-ca.pem")
+
+    def test_tls13_and_mtls_context_with_ephemeral_ecdsa_p384(self):
+        """Verifies real SSLContext enforces TLSv1.3, CERT_REQUIRED, hostname check, and paired mTLS."""
+        if not shutil.which("openssl"):
+            self.skipTest("openssl binary not available")
+
+        with tempfile.TemporaryDirectory(prefix="kshield_tls_test_") as tmpdir:
+            key_path = os.path.join(tmpdir, "ca.key")
+            cert_path = os.path.join(tmpdir, "ca.pem")
+            bad_ca = os.path.join(tmpdir, "corrupt.pem")
+            with open(bad_ca, "w", encoding="utf-8") as f:
+                f.write("NOT A VALID PEM CERTIFICATE\n")
+
+            subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "ec",
+                    "-pkeyopt", "ec_paramgen_curve:secp384r1",
+                    "-nodes", "-keyout", key_path, "-out", cert_path,
+                    "-days", "1", "-subj", "/CN=kshield-test-ca",
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+            ctx = kshield_nats.build_ssl_context(ca_file=cert_path)
+            self.assertIsInstance(ctx, ssl.SSLContext)
+            self.assertEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_3)
+            self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(ctx.check_hostname)
+
+            mtls_ctx = kshield_nats.build_ssl_context(
+                ca_file=cert_path, cert_file=cert_path, key_file=key_path
+            )
+            self.assertEqual(mtls_ctx.minimum_version, ssl.TLSVersion.TLSv1_3)
+
+            with self.assertRaises(kshield_nats.KShieldNatsTlsError):
+                kshield_nats.build_ssl_context(ca_file=cert_path, cert_file=cert_path)
+            with self.assertRaises(kshield_nats.KShieldNatsTlsError):
+                kshield_nats.build_ssl_context(ca_file=cert_path, key_file=key_path)
+            with self.assertRaises(kshield_nats.KShieldNatsTlsError):
+                kshield_nats.build_ssl_context(ca_file=bad_ca)
+
+    def test_soak_monitor_alert_uses_direct_nats_helper_not_subprocess(self):
+        """Verifies soak monitor publishes divergence alerts via kshield_nats without subprocess injection."""
+        with open(SOAK_PATH, "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("subprocess", src)
+        self.assertIn("_publish_nats_json", src)
+
+        captured = []
+        orig_pub = kshield_soak._publish_nats_json
+
+        async def fake_publish(topic, payload, **kwargs):
+            captured.append((topic, payload, kwargs))
+
+        with tempfile.TemporaryDirectory(prefix="kshield_soak_alert_") as tmpdir:
+            mon = kshield_soak.KShieldSoakMonitor(timeseries_path=os.path.join(tmpdir, "soak.jsonl"))
+            sample = {
+                "timestamp": 1766300000.0,
+                "consensus": {"index_drift": 12, "hash_match": False, "status": "DIVERGENT"},
+            }
+            try:
+                kshield_soak._publish_nats_json = fake_publish
+                os.environ["NATS_URL"] = "nats://10.20.30.40:4222"
+                mon._emit_divergence_alert(sample)
+            finally:
+                kshield_soak._publish_nats_json = orig_pub
+
+        self.assertEqual(len(captured), 1)
+        topic, payload, kwargs = captured[0]
+        self.assertEqual(topic, "kshield.security.alert")
+        self.assertEqual(payload["event_type"], "CONSENSUS_DIVERGENCE")
+        self.assertEqual(kwargs["servers"], "nats://10.20.30.40:4222")
+
+    def test_installer_and_systemd_units_wire_tls_helper(self):
+        """Verifies install.sh deploys kshield_nats.py and systemd units include TLS docs & hardening."""
+        with open(os.path.join(REPO_ROOT, "install.sh"), "r", encoding="utf-8") as f:
+            installer = f.read()
+        self.assertIn("kshield_nats.py", installer)
+
+        for unit in ("kshield-publisher.service", "kshield-witness.service", "kshield-soak.service"):
+            with open(os.path.join(REPO_ROOT, "systemd", unit), "r", encoding="utf-8") as f:
+                content = f.read()
+            self.assertIn("NATS_TLS_ENABLED", content, f"{unit} missing NATS_TLS_ENABLED")
+            self.assertIn("NATS_TLS_CA", content, f"{unit} missing NATS_TLS_CA")
+            self.assertIn("ProtectSystem=strict", content, f"{unit} missing ProtectSystem=strict")
+            self.assertIn("NoNewPrivileges=true", content, f"{unit} missing NoNewPrivileges=true")
+
+        with open(os.path.join(REPO_ROOT, "systemd", "kshield-soak.timer"), "r", encoding="utf-8") as f:
+            timer_content = f.read()
+        self.assertIn("https://github.com/mc493/kshield", timer_content)
+
+
+class TestPostPatchVerifier(unittest.TestCase):
+    """Validates KShieldPatchVerifier (/proc/*/maps stale VMAs, superblock-vs-VFS ro seal, reboot flag)."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="kshield_verify_patch_")
+        self.proc_root = os.path.join(self.tmpdir, "proc")
+        os.makedirs(self.proc_root, exist_ok=True)
+        self.mountinfo = os.path.join(self.tmpdir, "mountinfo")
+        self.reboot_flag = os.path.join(self.tmpdir, "reboot-required")
+        self.pkgs_flag = os.path.join(self.tmpdir, "reboot-required.pkgs")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_mountinfo(self, text: str):
+        with open(self.mountinfo, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def _add_fake_pid(self, pid: int, comm: str, maps_lines: list):
+        pdir = os.path.join(self.proc_root, str(pid))
+        os.makedirs(pdir, exist_ok=True)
+        with open(os.path.join(pdir, "comm"), "w", encoding="utf-8") as f:
+            f.write(comm + "\n")
+        with open(os.path.join(pdir, "maps"), "w", encoding="utf-8") as f:
+            f.write("\n".join(maps_lines) + "\n")
+
+    def test_mountinfo_sealed_ro_last_root_wins(self):
+        """Verifies stacked initramfs rootfs + final ro NVMe superblock resolves as SEALED_RO."""
+        self._write_mountinfo(
+            "2 1 0:2 / / rw - rootfs rootfs rw\n"
+            "29 2 259:2 / / ro,relatime shared:1 - ext4 /dev/nvme0n1p2 ro,errors=remount-ro\n"
+        )
+        res = kshield.KShieldPatchVerifier.verify_post_patch(
+            expect_ro_root=True,
+            proc_root=self.proc_root,
+            mountinfo_path=self.mountinfo,
+            reboot_flag=self.reboot_flag,
+            pkgs_flag=self.pkgs_flag,
+        )
+        self.assertTrue(res["clean"])
+        self.assertEqual(res["status"], "CLEAN")
+        self.assertEqual(res["root_mount"]["status"], "SEALED_RO")
+        self.assertTrue(res["root_mount"]["vfs_ro"])
+        self.assertTrue(res["root_mount"]["superblock_ro"])
+        self.assertEqual(res["root_mount"]["fs_type"], "ext4")
+
+    def test_mountinfo_vfs_only_ro_drift_fails_closed(self):
+        """Verifies VFS-only ro over a writable rw superblock is flagged as SUPERBLOCK_RW_DRIFT."""
+        self._write_mountinfo(
+            "29 1 259:2 / / ro,relatime shared:1 - ext4 /dev/nvme0n1p2 rw,errors=remount-ro\n"
+        )
+        res = kshield.KShieldPatchVerifier.verify_post_patch(
+            expect_ro_root=False,
+            proc_root=self.proc_root,
+            mountinfo_path=self.mountinfo,
+            reboot_flag=self.reboot_flag,
+            pkgs_flag=self.pkgs_flag,
+        )
+        self.assertFalse(res["clean"])
+        self.assertEqual(res["status"], "SUPERBLOCK_RW_DRIFT")
+        self.assertEqual(res["root_mount"]["status"], "VFS_ONLY_RO_DRIFT")
+        self.assertTrue(res["root_mount"]["vfs_ro"])
+        self.assertFalse(res["root_mount"]["superblock_ro"])
+
+    def test_mountinfo_rw_respects_expect_ro_root_flag(self):
+        """Verifies standard rw root passes unless --expect-ro-root is asserted."""
+        self._write_mountinfo(
+            "29 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw,errors=remount-ro\n"
+        )
+        ok = kshield.KShieldPatchVerifier.verify_post_patch(
+            expect_ro_root=False,
+            proc_root=self.proc_root,
+            mountinfo_path=self.mountinfo,
+            reboot_flag=self.reboot_flag,
+            pkgs_flag=self.pkgs_flag,
+        )
+        self.assertTrue(ok["clean"])
+        self.assertEqual(ok["root_mount"]["status"], "READ_WRITE")
+
+        strict_ro = kshield.KShieldPatchVerifier.verify_post_patch(
+            expect_ro_root=True,
+            proc_root=self.proc_root,
+            mountinfo_path=self.mountinfo,
+            reboot_flag=self.reboot_flag,
+            pkgs_flag=self.pkgs_flag,
+        )
+        self.assertFalse(strict_ro["clean"])
+        self.assertEqual(strict_ro["status"], "ROOT_NOT_SEALED_RO:READ_WRITE")
+
+    def test_stale_deleted_vma_scanner_filters_benign_and_catches_security_inodes(self):
+        """Verifies deleted .so, hwdb.bin, and immutable binaries are caught while memfd/shm/tmp/mesa are ignored."""
+        self._write_mountinfo("29 1 8:2 / / rw,relatime - ext4 /dev/sda2 rw\n")
+        self._add_fake_pid(101, "systemd-udevd", [
+            "7f0001000000-7f0001010000 r--p 00000000 08:02 100 /etc/udev/hwdb.bin (deleted)",
+            "7f0002000000-7f0002010000 r-xp 00001000 08:02 101 /usr/lib/x86_64-linux-gnu/libnss_sss.so.2 (deleted)",
+            "7f0002010000-7f0002020000 rw-p 00011000 08:02 101 /usr/lib/x86_64-linux-gnu/libnss_sss.so.2 (deleted)",
+        ])
+        self._add_fake_pid(202, "sshd", [
+            "55a000000000-55a000050000 r-xp 00000000 08:02 102 /usr/sbin/sshd (deleted)",
+        ])
+        self._add_fake_pid(303, "chromium", [
+            "7f0003000000-7f0003010000 rw-s 00000000 00:01 103 /memfd:wayland-shm (deleted)",
+            "7f0004000000-7f0004010000 rw-s 00000000 00:18 104 /dev/shm/.org.chromium.abc (deleted)",
+            "7f0005000000-7f0005010000 r-xp 00000000 00:20 105 /tmp/ctypes_jit.so (deleted)",
+            "7f0006000000-7f0006010000 rw-s 00000000 08:03 106 /var/cache/mesa_shader_cache/index (deleted)",
+        ])
+
+        res = kshield.KShieldPatchVerifier.verify_post_patch(
+            expect_ro_root=False,
+            proc_root=self.proc_root,
+            mountinfo_path=self.mountinfo,
+            reboot_flag=self.reboot_flag,
+            pkgs_flag=self.pkgs_flag,
+        )
+        self.assertFalse(res["clean"])
+        self.assertEqual(res["status"], "STALE_VMAS_DETECTED")
+        vma = res["stale_vmas"]
+        self.assertEqual(vma["stale_process_count"], 2)
+        self.assertEqual(vma["stale_mapping_count"], 3)
+        found_pids = {f["pid"] for f in vma["findings"]}
+        self.assertEqual(found_pids, {101, 202})
+
+    def test_reboot_required_flag_and_deduplicated_packages(self):
+        """Verifies /var/run/reboot-required and deduplicated .pkgs trigger REBOOT_REQUIRED."""
+        self._write_mountinfo("29 1 8:2 / / rw,relatime - ext4 /dev/sda2 rw\n")
+        with open(self.reboot_flag, "w", encoding="utf-8") as f:
+            f.write("*** System restart required ***\n")
+        with open(self.pkgs_flag, "w", encoding="utf-8") as f:
+            f.write("linux-image-7.0.0-56-generic\nlibc6\nlinux-image-7.0.0-56-generic\n")
+
+        res = kshield.KShieldPatchVerifier.verify_post_patch(
+            expect_ro_root=False,
+            proc_root=self.proc_root,
+            mountinfo_path=self.mountinfo,
+            reboot_flag=self.reboot_flag,
+            pkgs_flag=self.pkgs_flag,
+        )
+        self.assertFalse(res["clean"])
+        self.assertEqual(res["status"], "REBOOT_REQUIRED")
+        self.assertTrue(res["reboot"]["reboot_required"])
+        self.assertEqual(res["reboot"]["packages"], ["linux-image-7.0.0-56-generic", "libc6"])
+
+    def test_verify_patch_strict_exit_code(self):
+        """Verifies cmd_verify_patch exits with code 2 when --strict is set on non-clean verdict."""
+        orig = kshield.KShieldPatchVerifier.verify_post_patch
+        fake_res = {
+            "status": "STALE_VMAS_DETECTED",
+            "clean": False,
+            "reasons": ["STALE_VMAS_DETECTED"],
+            "expect_ro_root": False,
+            "root_mount": {"status": "READ_WRITE", "vfs_ro": False, "superblock_ro": False, "fs_type": "ext4"},
+            "stale_vmas": {
+                "stale_process_count": 1,
+                "stale_mapping_count": 1,
+                "permission_skipped_pids": 0,
+                "truncated": False,
+                "findings": [{"pid": 101, "comm": "sshd", "path": "/usr/sbin/sshd", "perms": "r-xp"}],
+            },
+            "reboot": {"reboot_required": False, "packages": [], "running_kernel": "7.0.0-test"},
+        }
+        args = kshield.build_parser().parse_args(["verify-patch", "--strict", "--json"])
+        buf = io.StringIO()
+        try:
+            kshield.KShieldPatchVerifier.verify_post_patch = classmethod(lambda cls, **kw: fake_res)
+            with contextlib.redirect_stdout(buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    kshield.cmd_verify_patch(args)
+            self.assertEqual(ctx.exception.code, 2)
+            rendered = json.loads(buf.getvalue())
+            self.assertEqual(rendered["status"], "STALE_VMAS_DETECTED")
+            self.assertFalse(rendered["clean"])
+        finally:
+            kshield.KShieldPatchVerifier.verify_post_patch = orig
 
 
 if __name__ == "__main__":

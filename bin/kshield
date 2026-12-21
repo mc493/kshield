@@ -1827,6 +1827,277 @@ def cmd_record_event(args):
         print("═══════════════════════════════════════════════════════════════════════════\n")
 
 
+class KShieldPatchVerifier:
+    """Post-patch integrity verifier: /proc/*/maps stale deleted VMAs, superblock-vs-VFS ro seal, and reboot flag."""
+
+    _BENIGN_DELETED_PREFIXES = (
+        "/memfd:",
+        "/dev/shm/",
+        "/tmp/",
+        "/var/tmp/",
+        "/run/user/",
+        "/SYSV",
+        "anon_inode:",
+        "[aio]",
+        "/drm",
+        "/.gl",
+    )
+    _BENIGN_DELETED_SUBSTRINGS = (
+        "mesa_shader_cache",
+        ".db-shm",
+        ".db-wal",
+        ".tdb",
+        ".lck",
+        "/dev/zero",
+    )
+    _IMMUTABLE_PREFIXES = ("/usr/", "/lib/", "/lib64/", "/bin/", "/sbin/", "/etc/", "/opt/")
+
+    @staticmethod
+    def check_root_mount_seal(mountinfo_path: str = "/proc/self/mountinfo") -> Dict[str, Any]:
+        """Distinguish true superblock ro from VFS-only ro,bind illusion on root '/'."""
+        if not os.path.exists(mountinfo_path):
+            return {
+                "status": "UNKNOWN",
+                "vfs_ro": False,
+                "superblock_ro": False,
+                "fs_type": "",
+                "source": "",
+                "vfs_options": [],
+                "superblock_options": [],
+            }
+        root_entry = None
+        try:
+            with open(mountinfo_path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    parts = line.strip().split()
+                    if len(parts) < 10 or parts[4] != "/":
+                        continue
+                    try:
+                        sep_idx = parts.index("-")
+                    except ValueError:
+                        continue
+                    if sep_idx + 3 >= len(parts):
+                        continue
+                    vfs_opts = parts[5].split(",")
+                    fs_type = parts[sep_idx + 1]
+                    source = parts[sep_idx + 2]
+                    sb_opts = parts[sep_idx + 3].split(",")
+                    root_entry = (vfs_opts, fs_type, source, sb_opts)
+        except OSError:
+            root_entry = None
+
+        if root_entry is None:
+            return {
+                "status": "UNKNOWN",
+                "vfs_ro": False,
+                "superblock_ro": False,
+                "fs_type": "",
+                "source": "",
+                "vfs_options": [],
+                "superblock_options": [],
+            }
+
+        vfs_opts, fs_type, source, sb_opts = root_entry
+        vfs_ro = "ro" in vfs_opts
+        sb_ro = "ro" in sb_opts
+        if vfs_ro and sb_ro:
+            status = "SEALED_RO"
+        elif vfs_ro and not sb_ro:
+            status = "VFS_ONLY_RO_DRIFT"
+        elif not vfs_ro and sb_ro:
+            status = "SUPERBLOCK_RO_VFS_RW"
+        else:
+            status = "READ_WRITE"
+
+        return {
+            "status": status,
+            "vfs_ro": vfs_ro,
+            "superblock_ro": sb_ro,
+            "fs_type": fs_type,
+            "source": source,
+            "vfs_options": vfs_opts,
+            "superblock_options": sb_opts,
+        }
+
+    @classmethod
+    def _is_security_stale_vma(cls, path: str, perms: str) -> bool:
+        if any(path.startswith(pref) for pref in cls._BENIGN_DELETED_PREFIXES):
+            return False
+        if any(sub in path for sub in cls._BENIGN_DELETED_SUBSTRINGS):
+            return False
+        base = os.path.basename(path)
+        if base.endswith(".so") or ".so." in base:
+            return True
+        if base == "hwdb.bin" or path.startswith("/etc/udev/"):
+            return True
+        if "x" in perms and any(path.startswith(pref) for pref in cls._IMMUTABLE_PREFIXES):
+            return True
+        return False
+
+    @classmethod
+    def scan_stale_deleted_vmas(
+        cls, proc_root: str = "/proc", max_findings: int = 50
+    ) -> Dict[str, Any]:
+        """Scan /proc/<pid>/maps for processes pinning unlinked (.so / hwdb.bin / binary) inodes."""
+        findings: List[Dict[str, Any]] = []
+        stale_pids = set()
+        total_stale_mappings = 0
+        permission_skipped = 0
+
+        try:
+            entries = sorted(os.listdir(proc_root))
+        except OSError:
+            entries = []
+
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            maps_path = os.path.join(proc_root, entry, "maps")
+            comm_path = os.path.join(proc_root, entry, "comm")
+            try:
+                with open(maps_path, "r", encoding="utf-8", errors="replace") as mf:
+                    lines = mf.readlines()
+            except PermissionError:
+                permission_skipped += 1
+                continue
+            except OSError:
+                continue
+
+            comm = ""
+            try:
+                with open(comm_path, "r", encoding="utf-8", errors="replace") as cf:
+                    comm = cf.read().strip()
+            except OSError:
+                comm = "unknown"
+
+            seen_paths = set()
+            for line in lines:
+                if "(deleted)" not in line:
+                    continue
+                parts = line.strip().split(None, 5)
+                if len(parts) < 6:
+                    continue
+                perms = parts[1]
+                raw_path = parts[5].strip()
+                if not raw_path.endswith("(deleted)"):
+                    continue
+                clean_path = raw_path[: -len("(deleted)")].strip()
+                if not clean_path or clean_path in seen_paths:
+                    continue
+                if not cls._is_security_stale_vma(clean_path, perms):
+                    continue
+                seen_paths.add(clean_path)
+                stale_pids.add(pid)
+                total_stale_mappings += 1
+                if len(findings) < max_findings:
+                    findings.append({
+                        "pid": pid,
+                        "comm": comm,
+                        "path": clean_path,
+                        "perms": perms,
+                    })
+
+        return {
+            "stale_process_count": len(stale_pids),
+            "stale_mapping_count": total_stale_mappings,
+            "permission_skipped_pids": permission_skipped,
+            "truncated": total_stale_mappings > len(findings),
+            "findings": findings,
+        }
+
+    @staticmethod
+    def check_reboot_required(
+        reboot_flag: str = "/var/run/reboot-required",
+        pkgs_flag: str = "/var/run/reboot-required.pkgs",
+    ) -> Dict[str, Any]:
+        """Inspect Debian/Ubuntu reboot-required sentinel and triggering package list."""
+        required = os.path.exists(reboot_flag)
+        pkgs: List[str] = []
+        if os.path.exists(pkgs_flag):
+            try:
+                with open(pkgs_flag, "r", encoding="utf-8", errors="replace") as f:
+                    seen = set()
+                    for ln in f:
+                        p = ln.strip()
+                        if p and p not in seen:
+                            seen.add(p)
+                            pkgs.append(p)
+            except OSError:
+                pass
+        return {
+            "reboot_required": required,
+            "packages": pkgs,
+            "running_kernel": os.uname().release,
+        }
+
+    @classmethod
+    def verify_post_patch(
+        cls,
+        *,
+        expect_ro_root: bool = False,
+        proc_root: str = "/proc",
+        mountinfo_path: str = "/proc/self/mountinfo",
+        reboot_flag: str = "/var/run/reboot-required",
+        pkgs_flag: str = "/var/run/reboot-required.pkgs",
+        max_findings: int = 50,
+    ) -> Dict[str, Any]:
+        """Run unified post-patch VMA, immutable-root superblock seal, and reboot verification."""
+        mount = cls.check_root_mount_seal(mountinfo_path=mountinfo_path)
+        vma = cls.scan_stale_deleted_vmas(proc_root=proc_root, max_findings=max_findings)
+        reboot = cls.check_reboot_required(reboot_flag=reboot_flag, pkgs_flag=pkgs_flag)
+
+        reasons: List[str] = []
+        if reboot["reboot_required"]:
+            reasons.append("REBOOT_REQUIRED")
+        if vma["stale_mapping_count"] > 0:
+            reasons.append("STALE_VMAS_DETECTED")
+        if mount["status"] == "VFS_ONLY_RO_DRIFT":
+            reasons.append("SUPERBLOCK_RW_DRIFT")
+        elif expect_ro_root and mount["status"] != "SEALED_RO":
+            reasons.append(f"ROOT_NOT_SEALED_RO:{mount['status']}")
+
+        clean = len(reasons) == 0
+        return {
+            "status": "CLEAN" if clean else reasons[0],
+            "clean": clean,
+            "reasons": reasons,
+            "expect_ro_root": expect_ro_root,
+            "root_mount": mount,
+            "stale_vmas": vma,
+            "reboot": reboot,
+        }
+
+
+def cmd_verify_patch(args):
+    res = KShieldPatchVerifier.verify_post_patch(
+        expect_ro_root=args.expect_ro_root,
+        max_findings=args.max_findings,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        rm = res["root_mount"]
+        vm = res["stale_vmas"]
+        rb = res["reboot"]
+        print("═══════════════════════════════════════════════════════════════════════════")
+        print("      [AEGIS-KERNEL]  POST-PATCH VMA, REBOOT & ROOT-SEAL VERIFIER          ")
+        print("═══════════════════════════════════════════════════════════════════════════")
+        print(f"  • Overall Verdict  : {res['status']} ({'PASS' if res['clean'] else 'ACTION REQUIRED'})")
+        print(f"  • Running Kernel   : {rb['running_kernel']}")
+        print(f"  • Reboot Flag      : {'REQUIRED (' + ', '.join(rb['packages']) + ')' if rb['reboot_required'] else 'CLEAN (no /var/run/reboot-required)'}")
+        print(f"  • Root '/' Seal    : {rm['status']} (VFS={'ro' if rm['vfs_ro'] else 'rw'}, Superblock={'ro' if rm['superblock_ro'] else 'rw'}, fs={rm['fs_type'] or 'unknown'})")
+        print(f"  • Stale Deleted VMA: {vm['stale_mapping_count']} mapping(s) across {vm['stale_process_count']} process(es) (perm-skipped: {vm['permission_skipped_pids']})")
+        for item in vm["findings"][:10]:
+            print(f"      - PID {item['pid']} ({item['comm']}): {item['path']} [{item['perms']}]")
+        if vm["truncated"]:
+            print(f"      ... truncated (showing first {len(vm['findings'])} of {vm['stale_mapping_count']})")
+        print("═══════════════════════════════════════════════════════════════════════════\n")
+
+    if args.strict and not res["clean"]:
+        sys.exit(2)
+
+
 def cmd_guard_ipv6_addrform(args):
     pin_path = args.pin_path or DEFAULT_IPV6_ADDRFORM_PIN
     cgroup_path = args.cgroup_path or DEFAULT_CGROUP2_ROOT
@@ -1928,6 +2199,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_af.add_argument("--cgroup-path", type=str, default=DEFAULT_CGROUP2_ROOT, help=f"cgroup2 root path (default: {DEFAULT_CGROUP2_ROOT})")
     p_af.add_argument("--json", action="store_true", help="Output result in structured JSON format")
 
+    # verify-patch (Post-patch stale VMA, superblock-vs-VFS ro seal & reboot-required verifier)
+    p_vp = subparsers.add_parser("verify-patch", help="Verify post-patch /proc/*/maps stale VMAs, root superblock-vs-VFS ro seal, and reboot-required status")
+    p_vp.add_argument("--expect-ro-root", action="store_true", help="Require root '/' to be sealed ro on both VFS and filesystem superblock")
+    p_vp.add_argument("--strict", action="store_true", help="Exit with code 2 when verdict is not CLEAN (for CI/CD and SRE gates)")
+    p_vp.add_argument("--max-findings", type=int, default=50, help="Maximum stale VMA rows to emit (default: 50)")
+    p_vp.add_argument("--json", action="store_true", help="Output report in structured JSON format")
+
     return parser
 
 
@@ -1955,6 +2233,8 @@ def main():
         cmd_record_event(args)
     elif args.command == "guard-ipv6-addrform":
         cmd_guard_ipv6_addrform(args)
+    elif args.command == "verify-patch":
+        cmd_verify_patch(args)
 
 
 if __name__ == "__main__":

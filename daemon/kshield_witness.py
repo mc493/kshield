@@ -26,6 +26,9 @@ import hashlib
 import logging
 from typing import Dict, Any, Optional
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from kshield_nats import KShieldNatsTlsError, connect_nats as _connect_nats_transport
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] [WITNESS-NOTARY] %(message)s")
 logger = logging.getLogger("KShieldWitness")
 
@@ -362,19 +365,23 @@ class KShieldWitness:
 async def main():
     witness = KShieldWitness()
 
-    from nats.aio.client import Client as NATS
-    nc = NATS()
     async def on_reconnected():
         logger.info("Reconnected to NATS cluster fabric; triggering catch-up check.")
         witness._schedule_catchup(witness.last_index + 1)
 
     logger.info(f"Connecting to NATS cluster at {NATS_URL}...")
-    await nc.connect(
-        NATS_URL,
-        reconnect_time_wait=2,
-        max_reconnect_attempts=-1,
-        reconnected_cb=on_reconnected,
-    )
+    try:
+        nc = await _connect_nats_transport(
+            servers=NATS_URL,
+            name=f"kshield-witness-{NODE_ID}",
+            connect_timeout=5,
+            reconnect_time_wait=2,
+            max_reconnect_attempts=-1,
+            reconnected_cb=on_reconnected,
+        )
+    except KShieldNatsTlsError as tls_err:
+        logger.critical(f"Fail-closed NATS TLS configuration error: {tls_err}")
+        sys.exit(1)
     witness.nc = nc
     logger.info("Connected to NATS cluster fabric.")
 

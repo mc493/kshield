@@ -68,6 +68,7 @@ echo "  [OK] Vault state permissions configured in /var/log/kshield"
 # 3. Install Daemons, Libraries and System Profiles
 echo "[INFO] Installing daemon modules to ${LIB_DIR}..."
 mkdir -p "${LIB_DIR}"
+install -m 644 "${SCRIPT_DIR}/daemon/kshield_nats.py" "${LIB_DIR}/kshield_nats.py"
 install -m 755 "${SCRIPT_DIR}/daemon/kshield_witness.py" "${LIB_DIR}/kshield_witness.py"
 install -m 755 "${SCRIPT_DIR}/daemon/kshield_publisher.py" "${LIB_DIR}/kshield_publisher.py"
 install -m 755 "${SCRIPT_DIR}/daemon/kshield_soak_monitor.py" "${LIB_DIR}/kshield_soak_monitor.py"

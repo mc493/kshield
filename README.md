@@ -163,7 +163,7 @@ sudo kshield guard-ipv6-addrform --apply
 sudo kshield guard-ipv6-addrform --retire
 ```
 
-### 8. Cross-Node Dual-Witness Streaming Bridge
+### 8. Cross-Node Dual-Witness Streaming Bridge (Optional TLS 1.3 / mTLS)
 ```bash
 # Primary Node: Forward newly committed blocks and 30s heartbeats to NATS
 sudo systemctl enable --now kshield-publisher
@@ -174,6 +174,19 @@ sudo systemctl enable --now kshield-witness
 # Verify dual-witness lockstep consensus from any authorized terminal
 kshield verify-ledger --witness-host 192.0.2.10
 ```
+
+All three NATS daemons (`kshield_publisher.py`, `kshield_witness.py`, and `kshield_soak_monitor.py`) share `daemon/kshield_nats.py`, supporting optional **fail-closed TLS 1.3 / mTLS** via systemd environment variables (`NATS_TLS_ENABLED=1`, `NATS_TLS_CA`, optional `NATS_TLS_CERT` + `NATS_TLS_KEY`, and `NATS_TLS_SERVER_NAME`). When enabled, TLS 1.2 downgrade is blocked (`TLSVersion.TLSv1_3`), `nats://` URLs auto-upgrade to `tls://`, and missing/mismatched certificates fail closed before connecting.
+
+### 9. Post-Patch VMA, Immutable-Root Seal & Reboot Verification
+```bash
+# Inspect /proc/*/maps stale (deleted) libraries/binaries, root '/' ro seal, and /var/run/reboot-required
+kshield verify-patch
+
+# Enforce immutable-root superblock seal & return exit code 2 on any drift (CI/CD / SRE gate)
+kshield verify-patch --expect-ro-root --strict --json
+```
+
+`kshield verify-patch` distinguishes true kernel filesystem **superblock `ro`** seals from deceptive VFS-only `ro` mount drift (`/proc/self/mountinfo`), filters benign transient unlinked mappings (`/memfd:`, `/dev/shm/`, `/tmp/`, shader caches), and flags security-relevant unlinked VMAs (`.so`, `hwdb.bin`, executable binaries) pinned by long-running daemons after package patching.
 
 ---
 
@@ -303,7 +316,7 @@ sudo kshield restore --snapshot-id 20260924_204512
 
 ## Automated Test Suite & Verification Matrix
 
-The repository includes a comprehensive 40-test verification suite with zero external dependencies, validating all core sub-engines:
+The repository includes a comprehensive 57-test verification suite with zero external dependencies, validating all core sub-engines:
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -321,6 +334,8 @@ python3 -m unittest discover -s tests -v
 | `TestPublisherBridge` | Validates bounded $O(1)$ tail-seeking, at-least-once read offset backpressure upon transport drops, and retry resilience. |
 | `TestWitnessNotary` | Validates $O(1)$ tail-seek baseline loading, reorder window draining, hash divergence, and epoch rotation detection. |
 | `TestSoakMonitorFailClosed` | Asserts fail-closed dual-witness consensus gating against vacuous empty-hash equality (`UNVERIFIED` on unreachable endpoints, `DIVERGENT` on same-index hash mismatch). |
+| `TestKShieldNatsTls` | Validates fail-closed TLS 1.3 / mTLS context construction (ephemeral ECDSA P-384), `nats://` $\to$ `tls://` upgrade, direct soak alert publishing (zero subprocess injection), and installer/systemd unit hardening. |
+| `TestPostPatchVerifier` | Validates `/proc/self/mountinfo` superblock-vs-VFS `ro` seal detection (`SEALED_RO`, `VFS_ONLY_RO_DRIFT`, `READ_WRITE`), `/proc/*/maps` stale `(deleted)` VMA filtering, `/var/run/reboot-required` parsing, and `--strict` exit code 2. |
 | `TestWatchdogNetwork` | Tests RFC 1035 wire-level DNS query checks, TCP L4 gateway probing, and socket creation. |
 | `TestBenchmarkHarness` | Validates the existence, structural integrity, and execution permissions of Dockerfile and shell reproduction harnesses. |
 | `TestCliParsing` | Validates CLI argument structures, defaults, and subcommand flag parsing. |

@@ -1,6 +1,6 @@
 [Unit]
 Description=Project Aegis-Kernel (UKDF) Soak & Drift Sentinel Timer
-Documentation=https://github.com/aegis-kernel/kshield
+Documentation=https://github.com/mc493/kshield
 
 [Timer]
 OnBootSec=2min
