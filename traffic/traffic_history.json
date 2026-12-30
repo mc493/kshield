@@ -1,5 +1,5 @@
 {
-  "badge_hits": 620,
+  "badge_hits": 624,
   "clones": [],
   "daily_beacon_hits": {
     "2026-09-27": 20,
@@ -83,7 +83,8 @@
     "2026-12-26": 3,
     "2026-12-27": 3,
     "2026-12-28": 4,
-    "2026-12-29": 3
+    "2026-12-29": 4,
+    "2026-12-30": 3
   },
   "daily_clones": {
     "2026-10-30": {
@@ -321,6 +322,10 @@
     "2026-12-27": {
       "count": 34,
       "uniques": 17
+    },
+    "2026-12-28": {
+      "count": 26,
+      "uniques": 13
     }
   },
   "daily_referrer_snapshots": {
@@ -659,6 +664,16 @@
         "count": 1,
         "uniques": 1
       }
+    },
+    "2026-12-30": {
+      "Google": {
+        "count": 3,
+        "uniques": 3
+      },
+      "github.com": {
+        "count": 43,
+        "uniques": 15
+      }
     }
   },
   "daily_views": {
@@ -897,19 +912,23 @@
     "2026-12-27": {
       "count": 1,
       "uniques": 1
+    },
+    "2026-12-28": {
+      "count": 6,
+      "uniques": 3
     }
   },
   "first_recorded": "2026-09-26T18:22:51.229513+00:00",
   "forks": 0,
-  "last_updated": "2026-12-29T05:32:50.682909+00:00",
+  "last_updated": "2026-12-30T04:32:06.508613+00:00",
   "open_issues": 0,
   "referrers": {
     "Google": {
       "count": 4,
       "first_seen": "2026-12-16",
-      "last_14d_count": 4,
-      "last_14d_uniques": 4,
-      "last_seen": "2026-12-29",
+      "last_14d_count": 3,
+      "last_14d_uniques": 3,
+      "last_seen": "2026-12-30",
       "uniques": 4
     },
     "cve.now": {
@@ -923,9 +942,9 @@
     "github.com": {
       "count": 59,
       "first_seen": "2026-11-13",
-      "last_14d_count": 42,
+      "last_14d_count": 43,
       "last_14d_uniques": 15,
-      "last_seen": "2026-12-29",
+      "last_seen": "2026-12-30",
       "uniques": 27
     },
     "jira-dc.paloaltonetworks.com": {
